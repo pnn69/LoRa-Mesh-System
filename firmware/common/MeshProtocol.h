@@ -76,6 +76,8 @@ struct MeshMessage {
     String status;
 
     uint8_t hops = 0;
+    // Position in the route path for reverse ACK routing.
+    uint8_t ackPos = 0;
 
     String path[MESH_MAX_PATH_LENGTH];
     uint8_t pathLength = 0;

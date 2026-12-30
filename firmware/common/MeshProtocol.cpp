@@ -6,6 +6,11 @@
  *
  * Messages are transmitted as plain JSON.
  * No RadioHead header or additional binary wrapper is used.
+ *
+ * The protocol is shared by:
+ * - ESP32 TTGO T-Beam bridge
+ * - Wio-E5 mesh nodes
+ * - Wio-E5 mailbox
  */
 
 #include "MeshProtocol.h"
@@ -62,8 +67,12 @@ MeshMessageType meshMessageTypeFromString(const String& type) {
  *
  * This is intentionally separate from JSON parsing so that
  * messages created internally can be validated too.
+ *
+ * ACK messages must contain a complete route and identify
+ * the previous node to which the acknowledgement is sent.
  */
 bool meshValidateMessage(const MeshMessage& message) {
+
     if (message.version != MESH_PROTOCOL_VERSION) {
         return false;
     }
@@ -96,6 +105,28 @@ bool meshValidateMessage(const MeshMessage& message) {
         return false;
     }
 
+    /*
+     * An ACK must contain at least two route entries:
+     * the previous node and the node generating the ACK.
+     *
+     * ackPos identifies the previous node.
+     * It must therefore be before the final route entry.
+     */
+    if (message.type == MeshMessageType::ACK) {
+
+        if (message.pathLength < 2) {
+            return false;
+        }
+
+        if (message.ackPos >= message.pathLength - 1) {
+            return false;
+        }
+    }
+
+    /*
+     * A command must specify which operation should
+     * be executed by its destination.
+     */
     if (message.type == MeshMessageType::COMMAND &&
         message.cmd.isEmpty()) {
         return false;
@@ -110,6 +141,9 @@ bool meshValidateMessage(const MeshMessage& message) {
  * Only fields relevant to the protocol are included.
  * Optional fields are omitted when they have no value.
  *
+ * ACK packets additionally contain ack_pos, which identifies
+ * the next node on the reverse route.
+ *
  * The resulting JSON is checked against the maximum packet
  * size before it is returned to the calling radio driver.
  */
@@ -119,6 +153,9 @@ bool meshEncodeMessage(
 ) {
     output = "";
 
+    /*
+     * Never transmit a message that fails protocol validation.
+     */
     if (!meshValidateMessage(message)) {
         return false;
     }
@@ -133,6 +170,16 @@ bool meshEncodeMessage(
     document["to"] = message.to;
     document["hops"] = message.hops;
 
+    /*
+     * Include the reverse-route position only in ACK packets.
+     */
+    if (message.type == MeshMessageType::ACK) {
+        document["ack_pos"] = message.ackPos;
+    }
+
+    /*
+     * Add optional message fields when they contain values.
+     */
     if (!message.cmd.isEmpty()) {
         document["cmd"] = message.cmd;
     }
@@ -149,16 +196,25 @@ bool meshEncodeMessage(
         document["battery_mv"] = message.batteryMv;
     }
 
+    /*
+     * Store the route path as a JSON array.
+     */
     JsonArray path = document["path"].to<JsonArray>();
 
     for (uint8_t i = 0; i < message.pathLength; i++) {
         path.add(message.path[i]);
     }
 
+    /*
+     * Include application-specific JSON data when available.
+     */
     if (!message.data.isNull()) {
         document["data"] = message.data;
     }
 
+    /*
+     * Check the required JSON size before serialization.
+     */
     const size_t requiredSize = measureJson(document);
 
     if (requiredSize == 0 ||
@@ -166,6 +222,9 @@ bool meshEncodeMessage(
         return false;
     }
 
+    /*
+     * Convert the JSON document into the output String.
+     */
     serializeJson(document, output);
 
     return output.length() <= MESH_MAX_PACKET_SIZE;
@@ -176,11 +235,19 @@ bool meshEncodeMessage(
  *
  * This function parses the shared fields and then validates
  * the resulting message before returning it to the application.
+ *
+ * Invalid JSON, oversized packets and incomplete ACK packets
+ * are rejected.
  */
 bool meshDecodeMessage(
     const String& input,
     MeshMessage& message
 ) {
+
+    /*
+     * Reject empty packets and packets larger than the
+     * maximum supported protocol packet size.
+     */
     if (input.isEmpty() ||
         input.length() > MESH_MAX_PACKET_SIZE) {
         return false;
@@ -188,6 +255,9 @@ bool meshDecodeMessage(
 
     JsonDocument document;
 
+    /*
+     * Parse the incoming JSON packet.
+     */
     const DeserializationError error =
         deserializeJson(document, input);
 
@@ -195,8 +265,14 @@ bool meshDecodeMessage(
         return false;
     }
 
+    /*
+     * Reset the destination message before filling its fields.
+     */
     message = MeshMessage();
 
+    /*
+     * Restore the basic protocol fields.
+     */
     message.version =
         document["v"] | static_cast<uint8_t>(0);
 
@@ -209,12 +285,36 @@ bool meshDecodeMessage(
     message.origin = document["origin"] | "";
     message.to = document["to"] | "";
 
+    /*
+     * Restore optional command and status information.
+     */
     message.cmd = document["cmd"] | "";
     message.status = document["status"] | "";
 
+    /*
+     * Restore hop count.
+     */
     message.hops =
         document["hops"] | static_cast<uint8_t>(0);
 
+    /*
+     * Restore the reverse-route position from ACK packets.
+     *
+     * An ACK without ack_pos is invalid and must be rejected.
+     */
+    if (message.type == MeshMessageType::ACK) {
+
+        if (!document["ack_pos"].is<uint8_t>()) {
+            return false;
+        }
+
+        message.ackPos =
+            document["ack_pos"].as<uint8_t>();
+    }
+
+    /*
+     * Restore optional numeric information.
+     */
     message.count = document["count"] | 0;
     message.batteryMv = document["battery_mv"] | 0;
 
@@ -224,13 +324,18 @@ bool meshDecodeMessage(
      * A packet containing too many path entries is rejected
      * rather than silently truncating the route.
      */
-    JsonArrayConst path = document["path"].as<JsonArrayConst>();
+    JsonArrayConst path =
+        document["path"].as<JsonArrayConst>();
 
     if (path.size() > MESH_MAX_PATH_LENGTH) {
         return false;
     }
 
+    /*
+     * Copy each route entry into the message.
+     */
     for (JsonVariantConst entry : path) {
+
         if (!entry.is<const char*>()) {
             return false;
         }
@@ -240,12 +345,15 @@ bool meshDecodeMessage(
     }
 
     /*
-     * Copy optional application-specific data.
+     * Copy optional application-specific JSON data.
      */
     if (document["data"].is<JsonObjectConst>()) {
         message.data.set(document["data"]);
     }
 
+    /*
+     * Perform final protocol validation.
+     */
     return meshValidateMessage(message);
 }
 
@@ -259,10 +367,12 @@ bool meshPathContainsNode(
     const MeshMessage& message,
     const String& nodeName
 ) {
+
     for (uint8_t i = 0; i < message.pathLength; i++) {
+
         if (message.path[i] == nodeName) {
             return true;
-        } 
+        }
     }
 
     return false;
@@ -273,11 +383,14 @@ bool meshPathContainsNode(
  *
  * A node may only appear once in a route.
  * The path must also remain within its configured limit.
+ *
+ * Returns true when the node was successfully added.
  */
 bool meshAddPathNode(
     MeshMessage& message,
     const String& nodeName
 ) {
+
     if (nodeName.isEmpty()) {
         return false;
     }
