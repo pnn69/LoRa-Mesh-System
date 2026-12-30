@@ -2,31 +2,89 @@
 /*
  * main.cpp
  *
- * Initial T-Beam bridge radio test.
+ * T-Beam LoRa mesh bridge.
  *
- * This is deliberately not the complete bridge firmware.
- * It tests SX1276 initialisation, reception and transmission.
+ * Main responsibilities:
+ * - SX1276 radio initialisation and reception.
+ * - WiFiManager Wi-Fi configuration.
+ * - MQTT connection and subscription.
+ * - Home Assistant MQTT command queue.
+ * - OTA firmware updates.
+ * - MQTT publication of the bridge IP address.
+ * - Communication with the separate WebMonitor module.
  *
- * Serial command:
- *   test
+ * The web page and event history are implemented in:
+ * WebMonitor.h and WebMonitor.cpp.
  *
- * Sends a legacy-compatible test command to floor1.
+ * All normal commands originate from Home Assistant via MQTT.
+ * No serial command interface is provided.
  */
 
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <ArduinoOTA.h>
+#include <cstring>
 
 #include "Config.h"
 #include "RadioDriver.h"
+#include "MQTTController.h"
+#include "WebMonitor.h"
+#include "secrets.h"
+
 
 // ============================================================
 // GLOBAL OBJECTS
 // ============================================================
 
+// LoRa radio driver.
 RadioDriver radio;
 
-static uint32_t nextTestMessageId = 1;
+// MQTT controller.
+MQTTController mqtt;
 
-static String serialInput;
+// Wi-Fi configuration manager.
+static WiFiManager wifiManager;
+
+// Separate web monitoring module.
+static WebMonitor webMonitor;
+
+
+// ============================================================
+// SYSTEM STATE
+// ============================================================
+
+static bool otaStarted = false;
+static bool mqttConfigured = false;
+
+// Last IP address successfully published to MQTT.
+static String lastPublishedIp = "";
+
+
+// ============================================================
+// COMMAND QUEUE
+// ============================================================
+
+// Maximum number of MQTT commands waiting for LoRa transmission.
+static constexpr uint8_t COMMAND_QUEUE_SIZE = 5;
+
+static String commandQueue[COMMAND_QUEUE_SIZE];
+
+static uint8_t queueReadIndex = 0;
+static uint8_t queueWriteIndex = 0;
+static uint8_t queuedCommands = 0;
+
+
+// ============================================================
+// CONNECTION RETRY TIMERS
+// ============================================================
+
+static uint32_t lastMqttAttempt = 0;
+static uint32_t lastWifiAttempt = 0;
+
+static constexpr uint32_t MQTT_RETRY_INTERVAL_MS = 5000UL;
+static constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 10000UL;
+
 
 // ============================================================
 // RADIO CONFIGURATION
@@ -54,6 +112,7 @@ static RadioConfig createRadioConfig()
     return config;
 }
 
+
 // ============================================================
 // RADIO INITIALISATION
 // ============================================================
@@ -61,11 +120,11 @@ static RadioConfig createRadioConfig()
 /*
  * Initialise the SX1276 radio and report its configuration.
  */
-static void initialiseRadio()
+static bool initialiseRadio()
 {
     Serial.println();
     Serial.println("========================================");
-    Serial.println("       T-BEAM MESH BRIDGE TEST");
+    Serial.println("          T-BEAM MESH BRIDGE");
     Serial.println("========================================");
 
     Serial.print("[SYSTEM] Bridge name: ");
@@ -80,12 +139,7 @@ static void initialiseRadio()
         Serial.print("[RADIO] Initialisation failed. Error: ");
         Serial.println(radio.getLastError());
 
-        Serial.println("[SYSTEM] Bridge cannot continue.");
-
-        while (true)
-        {
-            delay(1000);
-        }
+        return false;
     }
 
     Serial.println("[RADIO] Initialisation successful");
@@ -108,105 +162,518 @@ static void initialiseRadio()
     Serial.print(config.outputPowerDbm);
     Serial.println(" dBm");
 
-    Serial.println("[SYSTEM] Bridge initialisation complete");
-    Serial.println("[SYSTEM] Listening for LoRa packets");
-    Serial.println("[SYSTEM] Type test to send a test command");
-    Serial.println("========================================");
+    return true;
 }
 
+
 // ============================================================
-// TRANSMIT TEST COMMAND
+// WEB MONITOR STATUS UPDATE
 // ============================================================
 
 /*
- * Send a legacy-compatible test command to floor1.
+ * Pass the latest bridge status to the separate web monitor.
  *
- * The current node firmware can decode this JSON format.
+ * This function does not operate the web server itself.
+ * It only provides the information that the monitor displays.
  *
- * No physical relay should be connected during this test.
- * The current node firmware only decodes and routes commands.
+ * It is called regularly from loop().
  */
-static void sendTestCommand()
+static void updateWebMonitorStatus()
 {
-    String packet;
+    bool wifiConnected = (WiFi.status() == WL_CONNECTED);
 
-    packet.reserve(120);
+    String ipAddress = WiFi.localIP().toString();
 
-    packet =
-        "{\"to\":\"floor1\","
-        "\"id\":" + String(nextTestMessageId++) +
-        ",\"cmd\":\"pulse\","
-        "\"relay\":1,"
-        "\"duration\":0.25}";
+    bool mqttConnected = mqtt.connected();
 
-    Serial.println();
-    Serial.println("[TX] Sending test command:");
-    Serial.println(packet);
+    bool radioReady = radio.isReady();
 
-    if (!radio.transmit(packet))
+    uint32_t uptimeSeconds = millis() / 1000UL;
+
+    uint32_t freeHeap = ESP.getFreeHeap();
+
+    webMonitor.setSystemStatus(
+        wifiConnected,
+        ipAddress,
+        mqttConnected,
+        radioReady,
+        queuedCommands,
+        uptimeSeconds,
+        freeHeap
+    );
+}
+
+
+// ============================================================
+// COMMAND QUEUE
+// ============================================================
+
+/*
+ * Add an MQTT command to the local transmission queue.
+ */
+static bool enqueueCommand(const String& command)
+{
+    if (command.length() == 0 ||
+        command.length() > BRIDGE_MAX_PACKET_SIZE)
     {
-        Serial.print("[TX] Transmission failed. Error: ");
-        Serial.println(radio.getLastError());
+        Serial.println("[QUEUE] Rejected invalid packet length");
+        return false;
+    }
+
+    if (queuedCommands >= COMMAND_QUEUE_SIZE)
+    {
+        Serial.println("[QUEUE] Full! Command rejected");
+        return false;
+    }
+
+    commandQueue[queueWriteIndex] = command;
+
+    queueWriteIndex =
+        (queueWriteIndex + 1) % COMMAND_QUEUE_SIZE;
+
+    queuedCommands++;
+
+    Serial.print("[QUEUE] Command added. Waiting: ");
+    Serial.println(queuedCommands);
+
+    return true;
+}
+
+
+/*
+ * Remove the oldest command from the queue.
+ */
+static bool dequeueCommand(String& command)
+{
+    if (queuedCommands == 0)
+    {
+        return false;
+    }
+
+    command = commandQueue[queueReadIndex];
+
+    commandQueue[queueReadIndex] = "";
+
+    queueReadIndex =
+        (queueReadIndex + 1) % COMMAND_QUEUE_SIZE;
+
+    queuedCommands--;
+
+    return true;
+}
+
+
+// ============================================================
+// MQTT MESSAGE CALLBACK
+// ============================================================
+
+/*
+ * Handle a message received from the MQTT broker.
+ *
+ * The payload is copied into the command queue.
+ * Radio transmission takes place later in loop().
+ */
+static void onMqttMessage(
+    const char* topic,
+    uint8_t* payload,
+    unsigned int length)
+{
+    if (strcmp(topic, MQTT_TOPIC_TX) != 0)
+    {
         return;
     }
 
-    Serial.println("[TX] Transmission successful");
-    Serial.println("[TX] Radio returned to receive mode");
+    if (length == 0 ||
+        length > BRIDGE_MAX_PACKET_SIZE)
+    {
+        Serial.println("[MQTT] Invalid command size");
+        return;
+    }
+
+    String command;
+    command.reserve(length + 1);
+
+    for (unsigned int i = 0; i < length; i++)
+    {
+        command += static_cast<char>(payload[i]);
+    }
+
+    Serial.println();
+    Serial.println("[MQTT] Command received");
+
+    Serial.print("[MQTT] Payload: ");
+    Serial.println(command);
+
+    enqueueCommand(command);
 }
 
+
 // ============================================================
-// SERIAL COMMAND HANDLER
+// WIFI INITIALISATION
 // ============================================================
 
 /*
- * Read a command from the Serial Monitor.
+ * Start WiFiManager and connect to the configured Wi-Fi network.
  *
- * Typing "test" sends one test packet to floor1.
+ * WiFiManager stores Wi-Fi credentials in ESP32 nonvolatile
+ * storage. They do not belong in secrets.h.
  */
-static void handleSerialInput()
+static bool initialiseWiFi()
 {
-    while (Serial.available())
+    Serial.println();
+    Serial.println("[WIFI] Starting Wi-Fi configuration...");
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(BRIDGE_HOSTNAME);
+
+    wifiManager.setConfigPortalTimeout(180);
+    wifiManager.setConnectTimeout(20);
+
+    bool connected = wifiManager.autoConnect(
+        BRIDGE_WIFI_AP_NAME
+    );
+
+    if (!connected)
     {
-        char incoming = static_cast<char>(Serial.read());
+        Serial.println("[WIFI] Connection not available");
+        Serial.println("[WIFI] LoRa will continue operating");
+        return false;
+    }
 
-        if (incoming == '\r')
-        {
-            continue;
-        }
+    Serial.println("[WIFI] Connected successfully");
 
-        if (incoming == '\n')
-        {
-            serialInput.trim();
+    Serial.print("[WIFI] IP address: ");
+    Serial.println(WiFi.localIP());
 
-            if (serialInput.equalsIgnoreCase("test"))
-            {
-                sendTestCommand();
-            }
-            else if (serialInput.length() > 0)
-            {
-                Serial.print("[SERIAL] Unknown command: ");
-                Serial.println(serialInput);
-                Serial.println("[SERIAL] Available command: test");
-            }
+    return true;
+}
 
-            serialInput = "";
-        }
-        else if (serialInput.length() < 40)
-        {
-            serialInput += incoming;
-        }
+
+// ============================================================
+// MQTT INITIALISATION
+// ============================================================
+
+/*
+ * Configure MQTT and register the Home Assistant callback.
+ *
+ * This does not require an active Wi-Fi connection.
+ */
+static bool initialiseMQTT()
+{
+    Serial.println();
+    Serial.println("[MQTT] Configuring MQTT controller...");
+
+    mqtt.setMessageCallback(onMqttMessage);
+
+    bool configured = mqtt.begin(
+        MQTT_BROKER,
+        MQTT_PORT,
+        MQTT_CLIENT_ID,
+        MQTT_USERNAME,
+        MQTT_PASSWORD
+    );
+
+    if (!configured)
+    {
+        Serial.println("[MQTT] Configuration failed");
+        return false;
+    }
+
+    mqttConfigured = true;
+
+    Serial.println("[MQTT] Configuration complete");
+
+    return true;
+}
+
+
+// ============================================================
+// MQTT IP PUBLICATION
+// ============================================================
+
+/*
+ * Publish the current bridge IP address to MQTT.
+ *
+ * Topic:
+ * lorabridge/ip
+ *
+ * The IP is published again after each MQTT reconnection.
+ * It is also published if the bridge obtains a different IP.
+ */
+static void publishBridgeIp(bool forcePublish = false)
+{
+    if (!mqtt.connected())
+    {
+        return;
+    }
+
+    String currentIp = WiFi.localIP().toString();
+
+    if (currentIp == "0.0.0.0")
+    {
+        return;
+    }
+
+    if (!forcePublish && currentIp == lastPublishedIp)
+    {
+        return;
+    }
+
+    Serial.print("[MQTT] Publishing bridge IP: ");
+    Serial.println(currentIp);
+
+    if (mqtt.publish(MQTT_TOPIC_IP, currentIp.c_str()))
+    {
+        lastPublishedIp = currentIp;
+
+        Serial.println("[MQTT] IP address published");
+    }
+    else
+    {
+        Serial.println("[MQTT] IP publication failed");
     }
 }
 
+
 // ============================================================
-// RECEIVE HANDLER
+// MQTT CONNECTION
 // ============================================================
 
 /*
- * Check whether the SX1276 has received a packet.
+ * Connect to MQTT and subscribe to the Home Assistant
+ * transmission topic.
+ */
+static void connectMQTT()
+{
+    if (WiFi.status() != WL_CONNECTED || !mqttConfigured)
+    {
+        return;
+    }
+
+    Serial.println("[MQTT] Connecting to broker...");
+
+    if (!mqtt.connect())
+    {
+        Serial.println("[MQTT] Connection failed");
+        return;
+    }
+
+    Serial.println("[MQTT] Connected successfully");
+
+    if (mqtt.subscribe(MQTT_TOPIC_TX))
+    {
+        Serial.print("[MQTT] Subscribed to: ");
+        Serial.println(MQTT_TOPIC_TX);
+    }
+    else
+    {
+        Serial.println("[MQTT] Subscription failed");
+    }
+
+    // Publish the IP after every successful MQTT connection.
+    publishBridgeIp(true);
+
+    // Inform MQTT that the bridge is online.
+    mqtt.publish(MQTT_TOPIC_STATUS, "online");
+}
+
+
+// ============================================================
+// OTA FIRMWARE UPDATES
+// ============================================================
+
+/*
+ * Start the Arduino OTA service.
  *
- * Received payload and signal measurements are printed
- * for radio-link diagnostics.
+ * OTA allows firmware to be uploaded over Wi-Fi without
+ * connecting the USB cable.
+ *
+ * The OTA hostname is taken from Config.h:
+ * LoraMqttBridgeA
+ */
+static void initialiseOTA()
+{
+    if (otaStarted || WiFi.status() != WL_CONNECTED)
+    {
+        return;
+    }
+
+    Serial.println();
+    Serial.println("[OTA] Initialising wireless updates...");
+
+    ArduinoOTA.setHostname(BRIDGE_HOSTNAME);
+
+    // Report when a firmware upload begins.
+    ArduinoOTA.onStart([]()
+    {
+        Serial.println("[OTA] Firmware update started");
+    });
+
+    // Report upload progress.
+    ArduinoOTA.onProgress([](unsigned int progress,
+                             unsigned int total)
+    {
+        unsigned int percentage =
+            (progress * 100U) / total;
+
+        Serial.printf("[OTA] Progress: %u%%\r", percentage);
+    });
+
+    // Report successful completion.
+    ArduinoOTA.onEnd([]()
+    {
+        Serial.println();
+        Serial.println("[OTA] Update completed");
+    });
+
+    // Report OTA errors.
+    ArduinoOTA.onError([](ota_error_t error)
+    {
+        Serial.printf("[OTA] Error: %u\n", error);
+    });
+
+    ArduinoOTA.begin();
+
+    otaStarted = true;
+
+    Serial.println("[OTA] Wireless updates ready");
+    Serial.print("[OTA] Hostname: ");
+    Serial.println(BRIDGE_HOSTNAME);
+}
+
+
+// ============================================================
+// NETWORK MAINTENANCE
+// ============================================================
+
+/*
+ * Maintain Wi-Fi and MQTT connections.
+ *
+ * The radio and web monitor are independent of MQTT.
+ */
+static void updateNetwork()
+{
+    uint32_t now = millis();
+
+    // --------------------------------------------------------
+    // Wi-Fi reconnection
+    // --------------------------------------------------------
+
+    if (WiFi.status() != WL_CONNECTED)
+    {
+        if (now - lastWifiAttempt >= WIFI_RETRY_INTERVAL_MS)
+        {
+            lastWifiAttempt = now;
+
+            Serial.println("[WIFI] Attempting reconnection");
+
+            WiFi.reconnect();
+        }
+
+        return;
+    }
+
+    // --------------------------------------------------------
+    // OTA initialisation
+    // --------------------------------------------------------
+
+    // Start OTA once Wi-Fi is connected.
+    if (!otaStarted)
+    {
+        initialiseOTA();
+    }
+
+    // --------------------------------------------------------
+    // MQTT reconnection
+    // --------------------------------------------------------
+
+    if (!mqtt.connected())
+    {
+        if (now - lastMqttAttempt >= MQTT_RETRY_INTERVAL_MS)
+        {
+            lastMqttAttempt = now;
+
+            connectMQTT();
+        }
+
+        return;
+    }
+
+    // Allow PubSubClient to process incoming messages.
+    mqtt.loop();
+
+    // Detect a changed IP address.
+    publishBridgeIp(false);
+}
+
+
+// ============================================================
+// COMMAND TRANSMISSION
+// ============================================================
+
+/*
+ * Transmit the oldest queued MQTT command over LoRa.
+ *
+ * The original JSON payload is sent unchanged in this stage.
+ *
+ * Each transmission attempt is also recorded by WebMonitor.
+ * The current radio driver does not provide a TX RSSI or SNR,
+ * so zero is used for those two fields on TX events.
+ */
+static void processCommandQueue()
+{
+    if (!radio.isReady() || queuedCommands == 0)
+    {
+        return;
+    }
+
+    String command;
+
+    if (!dequeueCommand(command))
+    {
+        return;
+    }
+
+    Serial.println();
+    Serial.println("[LORA TX] Sending Home Assistant command");
+
+    Serial.print("[LORA TX] Payload: ");
+    Serial.println(command);
+
+    bool txSuccess = radio.transmit(command);
+
+    // Record the transmission attempt in the web monitor.
+    webMonitor.addRadioEvent(
+        "TX",
+        command,
+        0,
+        0.0f,
+        txSuccess
+    );
+
+    if (!txSuccess)
+    {
+        Serial.print("[LORA TX] Transmission failed. Error: ");
+        Serial.println(radio.getLastError());
+
+        // Retry and acknowledgement handling will be added
+        // with the mesh command manager.
+        return;
+    }
+
+    Serial.println("[LORA TX] Transmission successful");
+}
+
+
+// ============================================================
+// RADIO RECEIVE HANDLER
+// ============================================================
+
+/*
+ * Check for a received LoRa packet and print its details.
+ *
+ * The received packet, RSSI and SNR are also passed to
+ * WebMonitor for display in the browser.
  */
 static void handleRadioReceive()
 {
@@ -238,29 +705,127 @@ static void handleRadioReceive()
     Serial.print(snr, 2);
     Serial.println(" dB");
 
+    // Record the received packet and its radio signal values.
+    webMonitor.addRadioEvent(
+        "RX",
+        packet,
+        rssi,
+        snr,
+        true
+    );
+
     Serial.println("----------------------------------------");
 }
+
 
 // ============================================================
 // SETUP
 // ============================================================
 
+/*
+ * Initialise the bridge.
+ *
+ * Radio starts first. Wi-Fi and MQTT are then configured.
+ * The web monitor is started as a separate module.
+ */
 void setup()
 {
     Serial.begin(BRIDGE_SERIAL_BAUD);
 
     delay(1500);
 
-    initialiseRadio();
+    bool radioReady = initialiseRadio();
+
+    if (!radioReady)
+    {
+        Serial.println("[SYSTEM] Radio unavailable");
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    Serial.println();
+    Serial.println("[SYSTEM] Starting network services");
+
+    bool wifiReady = initialiseWiFi();
+
+    // Start OTA immediately if Wi-Fi connected.
+    if (wifiReady)
+    {
+        initialiseOTA();
+    }
+
+    // Configure MQTT even if Wi-Fi is temporarily unavailable.
+    initialiseMQTT();
+
+    // Start the separate web monitoring module.
+    webMonitor.begin();
+
+    // Initialise the information shown on the monitor.
+    updateWebMonitorStatus();
+
+    lastWifiAttempt = millis();
+    lastMqttAttempt = millis();
+
+    if (wifiReady && mqttConfigured)
+    {
+        connectMQTT();
+    }
+
+    Serial.println();
+    Serial.println("[SYSTEM] Bridge initialisation complete");
+    Serial.println("[SYSTEM] LoRa reception active");
+    Serial.println("[SYSTEM] MQTT command input configured");
+    Serial.println("[SYSTEM] Web monitor configured");
+
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        Serial.print("[WEB] Open http://");
+        Serial.print(WiFi.localIP());
+        Serial.println("/");
+    }
+
+    Serial.println("========================================");
 }
+
 
 // ============================================================
 // MAIN LOOP
 // ============================================================
 
+/*
+ * Main bridge processing loop.
+ *
+ * Each service is handled independently:
+ * - Wi-Fi and MQTT maintenance.
+ * - OTA update handling.
+ * - Web monitor requests and status.
+ * - LoRa reception.
+ * - Queued LoRa transmissions.
+ */
 void loop()
 {
-    handleSerialInput();
+    updateNetwork();
 
+    // Process incoming wireless firmware updates.
+    if (otaStarted)
+    {
+        ArduinoOTA.handle();
+    }
+
+    // Process browser requests.
+    webMonitor.update();
+
+    // Refresh the status information displayed by the monitor.
+    updateWebMonitorStatus();
+
+    // Check for incoming LoRa packets.
     handleRadioReceive();
+
+    // Transmit queued Home Assistant commands.
+    processCommandQueue();
+
+    delay(2);
 }

@@ -25,6 +25,40 @@
 static constexpr char BRIDGE_NAME[] = "br1";
 
 // ============================================================
+// WI-FI CONFIGURATION
+// ============================================================
+
+// Access point shown when Wi-Fi credentials need configuring.
+static constexpr char BRIDGE_WIFI_AP_NAME[] = "LoRaBridge-Setup";
+
+// Hostname used on the local network.
+static constexpr char BRIDGE_HOSTNAME[] = "LoraMqttBridgeA";
+
+// ============================================================
+// MQTT CONFIGURATION
+// ============================================================
+
+static constexpr char MQTT_BROKER[] = "192.168.1.11";
+static constexpr uint16_t MQTT_PORT = 1883;
+
+static constexpr char MQTT_CLIENT_ID[] = "LoRaBridgeA";
+
+// Home Assistant command input.
+static constexpr char MQTT_TOPIC_TX[] = "lorabridge/tx";
+
+// Node messages and acknowledgements.
+static constexpr char MQTT_TOPIC_RX_PREFIX[] = "lorabridge/rx/";
+static constexpr char MQTT_TOPIC_ACK_PREFIX[] = "lorabridge/ack/";
+
+// Bridge status and IP address.
+static constexpr char MQTT_TOPIC_STATUS[] = "lorabridge/status";
+static constexpr char MQTT_TOPIC_IP[] = "lorabridge/ip";
+
+// Reconnection interval.
+static constexpr uint32_t MQTT_RECONNECT_INTERVAL_MS = 5000;
+
+
+// ============================================================
 // SERIAL
 // ============================================================
 

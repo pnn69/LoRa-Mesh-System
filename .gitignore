@@ -1,3 +1,5 @@
 .history/
 .pio
 .vscode
+# Ignore all secrets.h files everywhere
+**/secrets.h
