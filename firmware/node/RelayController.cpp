@@ -2,207 +2,477 @@
 /*
  * RelayController.cpp
  *
- * Implementation of optional relay control.
+ * Flexible multi-relay controller implementation.
  *
- * The relay is active HIGH and inactive LOW.
- *
- * The controller uses millis() to switch the relay off
- * automatically without blocking the mesh firmware.
+ * All relay outputs are controlled without delay().
+ * This allows the mesh firmware to continue receiving,
+ * forwarding and processing radio packets.
  */
 
 #include "RelayController.h"
 
 
+// ------------------------------------------------------------
+// INITIALISATION
+// ------------------------------------------------------------
+
 /*
- * Initialise the relay controller.
+ * Initialise all configured relay channels.
  *
- * If the node has no relay hardware, the function returns
- * without configuring the relay pin.
+ * Only enabled channels are configured as GPIO outputs.
  *
- * If relay hardware is present, the output is configured
- * and immediately placed in its inactive LOW state.
+ * Invalid configurations are skipped:
+ * - Relay number zero.
+ * - Duplicate relay numbers.
+ * - Duplicate physical GPIO pins.
+ * - More than RELAY_MAX_CHANNELS channels.
+ *
+ * All successfully configured relays start inactive.
  */
 void RelayController::begin(
-    bool hasRelay,
-    uint32_t relayPin,
-    uint32_t maximumPulseMs
+    const RelayChannelConfig* channels,
+    uint8_t channelCount,
+    uint32_t maximumActivationMs
 )
 {
-    // Store whether relay hardware exists on this node.
-    relayAvailable = hasRelay;
+    // Reset the current controller state.
+    relayCount = 0;
+    initialised = false;
 
-    // Store the configured relay pin.
-    relayOutputPin = relayPin;
+    // Store the maximum activation time.
+    this->maximumActivationMs = maximumActivationMs;
 
-    // Store the maximum permitted activation duration.
-    this->maximumPulseMs = maximumPulseMs;
-
-    // Start in the inactive state.
-    relayActive = false;
-
-    // No active switch-off timer exists yet.
-    switchOffAt = 0;
-
-    // Mark the controller as initialised.
-    initialised = true;
-
-    /*
-     * A node without a relay must not initialise the pin.
-     *
-     * It remains fully capable of mesh communication
-     * and repeater operation.
-     */
-    if (!relayAvailable)
+    if (this->maximumActivationMs == 0)
     {
+        this->maximumActivationMs = 60000UL;
+    }
+
+    // Clear all previous channel states.
+    for (uint8_t i = 0; i < RELAY_MAX_CHANNELS; i++)
+    {
+        relayChannels[i] = RelayChannelState();
+    }
+
+    // No configuration array means no relay hardware.
+    if (channels == nullptr)
+    {
+        initialised = true;
         return;
     }
 
-    // Configure the relay output.
-    pinMode(relayOutputPin, OUTPUT);
+    // Limit the number of channels to the supported maximum.
+    if (channelCount > RELAY_MAX_CHANNELS)
+    {
+        channelCount = RELAY_MAX_CHANNELS;
+    }
 
-    // Ensure the relay is inactive at startup.
-    digitalWrite(relayOutputPin, LOW);
+    // Examine each supplied relay configuration.
+    for (uint8_t i = 0; i < channelCount; i++)
+    {
+        const RelayChannelConfig& config = channels[i];
+
+        // Ignore disabled relay channels.
+        if (!config.enabled)
+        {
+            continue;
+        }
+
+        // Logical relay number zero is reserved as invalid.
+        if (config.relayNumber == 0)
+        {
+            continue;
+        }
+
+        bool duplicate = false;
+
+        // Check for duplicate logical relay numbers or pins.
+        for (uint8_t j = 0; j < relayCount; j++)
+        {
+            if (
+                relayChannels[j].config.relayNumber ==
+                    config.relayNumber ||
+                relayChannels[j].config.pin == config.pin
+            )
+            {
+                duplicate = true;
+                break;
+            }
+        }
+
+        // Do not initialise conflicting configurations.
+        if (duplicate)
+        {
+            continue;
+        }
+
+        // Store the configuration in the next free slot.
+        RelayChannelState& channel = relayChannels[relayCount];
+
+        channel.config = config;
+        channel.active = false;
+        channel.switchOffAt = 0;
+
+        // Configure the physical output.
+        pinMode(channel.config.pin, OUTPUT);
+
+        // Immediately set the inactive output level.
+        writeInactive(channel);
+
+        channel.initialised = true;
+
+        // Count this successfully configured relay.
+        relayCount++;
+    }
+
+    // Mark the controller as ready.
+    initialised = true;
+}
+
+
+// ------------------------------------------------------------
+// RELAY LOOKUP
+// ------------------------------------------------------------
+
+/*
+ * Find a configured relay by logical relay number.
+ *
+ * This allows mesh commands to refer to relay 1, relay 2,
+ * etc., without knowing the physical GPIO pin.
+ */
+RelayChannelState* RelayController::findRelay(
+    uint8_t relayNumber
+)
+{
+    if (!initialised)
+    {
+        return nullptr;
+    }
+
+    for (uint8_t i = 0; i < relayCount; i++)
+    {
+        if (
+            relayChannels[i].config.relayNumber == relayNumber &&
+            relayChannels[i].initialised
+        )
+        {
+            return &relayChannels[i];
+        }
+    }
+
+    return nullptr;
 }
 
 
 /*
- * Activate the relay for a specified duration.
+ * Const version of relay lookup.
+ *
+ * Used by functions that only inspect relay state.
+ */
+const RelayChannelState* RelayController::findRelay(
+    uint8_t relayNumber
+) const
+{
+    if (!initialised)
+    {
+        return nullptr;
+    }
+
+    for (uint8_t i = 0; i < relayCount; i++)
+    {
+        if (
+            relayChannels[i].config.relayNumber == relayNumber &&
+            relayChannels[i].initialised
+        )
+        {
+            return &relayChannels[i];
+        }
+    }
+
+    return nullptr;
+}
+
+
+// ------------------------------------------------------------
+// PHYSICAL OUTPUT CONTROL
+// ------------------------------------------------------------
+
+/*
+ * Write the inactive electrical level to a relay output.
+ *
+ * Active HIGH:
+ *   Inactive = LOW.
+ *
+ * Active LOW:
+ *   Inactive = HIGH.
+ */
+void RelayController::writeInactive(
+    RelayChannelState& channel
+)
+{
+    uint8_t inactiveLevel =
+        channel.config.activeHigh ? LOW : HIGH;
+
+    digitalWrite(channel.config.pin, inactiveLevel);
+}
+
+
+/*
+ * Write the active electrical level to a relay output.
+ *
+ * Active HIGH:
+ *   Active = HIGH.
+ *
+ * Active LOW:
+ *   Active = LOW.
+ */
+void RelayController::writeActive(
+    RelayChannelState& channel
+)
+{
+    uint8_t activeLevel =
+        channel.config.activeHigh ? HIGH : LOW;
+
+    digitalWrite(channel.config.pin, activeLevel);
+}
+
+
+// ------------------------------------------------------------
+// SWITCH RELAY ON
+// ------------------------------------------------------------
+
+/*
+ * Switch a relay on.
+ *
+ * The automatic switch-off timer is set to the maximum
+ * configured activation duration.
+ *
+ * This prevents a lost OFF command from leaving a relay
+ * permanently energised.
+ */
+bool RelayController::setOn(uint8_t relayNumber)
+{
+    RelayChannelState* channel = findRelay(relayNumber);
+
+    if (channel == nullptr)
+    {
+        return false;
+    }
+
+    // Activate the physical output.
+    writeActive(*channel);
+
+    channel->active = true;
+
+    // Start the maximum activation safety timer.
+    channel->switchOffAt =
+        millis() + maximumActivationMs;
+
+    return true;
+}
+
+
+// ------------------------------------------------------------
+// SWITCH RELAY OFF
+// ------------------------------------------------------------
+
+/*
+ * Switch a relay off immediately.
+ *
+ * Also clears its automatic switch-off timer.
+ */
+bool RelayController::setOff(uint8_t relayNumber)
+{
+    RelayChannelState* channel = findRelay(relayNumber);
+
+    if (channel == nullptr)
+    {
+        return false;
+    }
+
+    // Set the output to its inactive electrical level.
+    writeInactive(*channel);
+
+    channel->active = false;
+    channel->switchOffAt = 0;
+
+    return true;
+}
+
+
+// ------------------------------------------------------------
+// PULSE RELAY
+// ------------------------------------------------------------
+
+/*
+ * Activate a relay for a specified duration.
  *
  * The requested duration is limited to the configured
  * maximum activation time.
  *
- * millis() is used instead of delay(), allowing the node
- * to continue receiving and forwarding mesh messages.
+ * A zero-duration request is rejected.
  */
-bool RelayController::activate(uint32_t durationMs)
+bool RelayController::pulse(
+    uint8_t relayNumber,
+    uint32_t durationMs
+)
 {
-    // The controller must be initialised first.
-    if (!initialised)
+    RelayChannelState* channel = findRelay(relayNumber);
+
+    if (channel == nullptr)
     {
         return false;
     }
 
-    // A node without relay hardware cannot activate a relay.
-    if (!relayAvailable)
-    {
-        return false;
-    }
-
-    // A zero-duration activation is not permitted.
+    // Reject an invalid duration.
     if (durationMs == 0)
     {
         return false;
     }
 
-    // Limit the requested duration to the configured maximum.
-    if (durationMs > maximumPulseMs)
+    // Enforce the configured maximum duration.
+    if (durationMs > maximumActivationMs)
     {
-        durationMs = maximumPulseMs;
+        durationMs = maximumActivationMs;
     }
 
-    // Switch the relay on.
-    digitalWrite(relayOutputPin, HIGH);
+    // Activate the physical output.
+    writeActive(*channel);
 
-    // Record the active state.
-    relayActive = true;
+    channel->active = true;
 
-    // Calculate the automatic switch-off time.
-    switchOffAt = millis() + durationMs;
+    // Calculate the automatic switch-off deadline.
+    channel->switchOffAt = millis() + durationMs;
 
     return true;
 }
 
 
 /*
- * Switch the relay off immediately.
+ * Compatibility helper for the original single-relay design.
  *
- * This function is safe to call even when the relay is
- * already inactive or the node has no relay hardware.
+ * This activates logical relay number 1.
  */
-void RelayController::deactivate()
+bool RelayController::activate(uint32_t durationMs)
 {
-    // Nothing to control if initialisation has not occurred.
-    if (!initialised)
-    {
-        return;
-    }
-
-    // Only manipulate the pin if relay hardware exists.
-    if (relayAvailable)
-    {
-        digitalWrite(relayOutputPin, LOW);
-    }
-
-    // Record the inactive state.
-    relayActive = false;
-
-    // Clear the automatic switch-off timer.
-    switchOffAt = 0;
+    return pulse(1, durationMs);
 }
 
 
+// ------------------------------------------------------------
+// AUTOMATIC SWITCH-OFF
+// ------------------------------------------------------------
+
 /*
- * Check whether the relay activation time has expired.
+ * Check every relay's automatic switch-off timer.
  *
- * This function must be called frequently from loop().
+ * Call this regularly from loop().
  *
- * The signed subtraction makes the time comparison safe
- * when millis() eventually wraps around.
+ * The signed subtraction handles millis() rollover.
  */
 void RelayController::update()
 {
-    // Nothing to update before initialisation.
     if (!initialised)
     {
         return;
     }
 
-    // Nothing to update if the node has no relay.
-    if (!relayAvailable)
+    uint32_t currentTime = millis();
+
+    for (uint8_t i = 0; i < relayCount; i++)
+    {
+        RelayChannelState& channel = relayChannels[i];
+
+        if (!channel.active)
+        {
+            continue;
+        }
+
+        if (
+            static_cast<int32_t>(
+                currentTime - channel.switchOffAt
+            ) >= 0
+        )
+        {
+            writeInactive(channel);
+
+            channel.active = false;
+            channel.switchOffAt = 0;
+        }
+    }
+}
+
+
+// ------------------------------------------------------------
+// ALL RELAYS OFF
+// ------------------------------------------------------------
+
+/*
+ * Switch every configured relay off.
+ *
+ * Useful for controlled shutdown and safety handling.
+ */
+void RelayController::deactivateAll()
+{
+    if (!initialised)
     {
         return;
     }
 
-    // Only check the timer while the relay is active.
-    if (!relayActive)
+    for (uint8_t i = 0; i < relayCount; i++)
     {
-        return;
-    }
+        RelayChannelState& channel = relayChannels[i];
 
-    /*
-     * Check whether the scheduled switch-off time has arrived.
-     *
-     * Signed subtraction handles millis() rollover.
-     */
-    if (static_cast<int32_t>(millis() - switchOffAt) >= 0)
-    {
-        deactivate();
+        writeInactive(channel);
+
+        channel.active = false;
+        channel.switchOffAt = 0;
     }
 }
 
 
+// ------------------------------------------------------------
+// STATUS
+// ------------------------------------------------------------
+
 /*
- * Report whether relay hardware is configured.
+ * Check whether a logical relay is configured.
  */
-bool RelayController::hasRelay() const
+bool RelayController::hasRelay(uint8_t relayNumber) const
 {
-    return relayAvailable;
+    return findRelay(relayNumber) != nullptr;
 }
 
 
 /*
- * Report whether the relay is currently active.
+ * Report whether a logical relay is currently active.
  */
-bool RelayController::isActive() const
+bool RelayController::isActive(uint8_t relayNumber) const
 {
-    return relayActive;
+    const RelayChannelState* channel =
+        findRelay(relayNumber);
+
+    if (channel == nullptr)
+    {
+        return false;
+    }
+
+    return channel->active;
 }
 
 
 /*
- * Return the configured maximum relay activation duration.
+ * Return the number of successfully configured relay channels.
  */
-uint32_t RelayController::getMaximumPulseMs() const
+uint8_t RelayController::getRelayCount() const
 {
-    return maximumPulseMs;
+    return relayCount;
+}
+
+
+/*
+ * Return the maximum permitted activation time.
+ */
+uint32_t RelayController::getMaximumActivationMs() const
+{
+    return maximumActivationMs;
 }
