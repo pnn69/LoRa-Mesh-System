@@ -126,9 +126,20 @@ bool RadioDriver::begin(const RadioConfig& config)
     // Clear any previous receive notification.
     packetReceivedFlag = false;
 
-    // Configure the board-specific RF switch before radio.begin().
-    configureRfSwitch();
+    /*
+    * Enable the Wio-E5 Mini's external 32 MHz TCXO.
+    *
+    * PB0 controls the TCXO supply on this board.
+    * The oscillator must be powered before radio initialisation.
+    */
+    pinMode(PB0, OUTPUT);
+    digitalWrite(PB0, HIGH);
 
+    // Allow the TCXO supply and oscillator to stabilise.
+    delay(10);
+
+    // Configure the board-specific RF switch.
+    configureRfSwitch();
     /*
      * Initialise the LoRa radio.
      *

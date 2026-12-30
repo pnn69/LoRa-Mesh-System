@@ -108,7 +108,7 @@ static constexpr uint16_t NODE_RADIO_PREAMBLE_LENGTH = 8;
 
 static constexpr int8_t NODE_RADIO_OUTPUT_POWER_DBM = 20;
 
-static constexpr float NODE_RADIO_TCXO_VOLTAGE = 0.0f;
+static constexpr float NODE_RADIO_TCXO_VOLTAGE = 1.7f;
 
 
 // ============================================================
