@@ -1,13 +1,12 @@
+
 #include "WebMonitor.h"
 #include "Config.h"
 
 #include <WiFi.h>
 #include <ArduinoJson.h>
+
 // -----------------------------------------------------------------------------
 // Web monitor HTML page
-//
-// The browser retrieves live status and the latest radio events from
-// /api/status. The page refreshes automatically every two seconds.
 // -----------------------------------------------------------------------------
 
 static const char MONITOR_HTML[] PROGMEM = R"rawliteral(
@@ -87,30 +86,12 @@ pre {
 <div class="card">
     <h2>System status</h2>
     <div class="grid">
-        <div>
-            <div class="label">Bridge</div>
-            <div class="value" id="bridge">-</div>
-        </div>
-        <div>
-            <div class="label">IP address</div>
-            <div class="value" id="ip">-</div>
-        </div>
-        <div>
-            <div class="label">Wi-Fi</div>
-            <div class="value" id="wifi">-</div>
-        </div>
-        <div>
-            <div class="label">MQTT</div>
-            <div class="value" id="mqtt">-</div>
-        </div>
-        <div>
-            <div class="label">LoRa radio</div>
-            <div class="value" id="radio">-</div>
-        </div>
-        <div>
-            <div class="label">Commands waiting</div>
-            <div class="value" id="queue">-</div>
-        </div>
+        <div><div class="label">Bridge</div><div class="value" id="bridge">-</div></div>
+        <div><div class="label">IP address</div><div class="value" id="ip">-</div></div>
+        <div><div class="label">Wi-Fi</div><div class="value" id="wifi">-</div></div>
+        <div><div class="label">MQTT</div><div class="value" id="mqtt">-</div></div>
+        <div><div class="label">LoRa radio</div><div class="value" id="radio">-</div></div>
+        <div><div class="label">Commands waiting</div><div class="value" id="queue">-</div></div>
     </div>
 </div>
 
@@ -234,8 +215,8 @@ async function refreshStatus() {
                     event.command,
                     event.id,
                     event.route,
-                    event.rssi + " dBm",
-                    event.snr,
+                    event.rssi === null ? "N/A" : event.rssi + " dBm",
+                    event.snr === null ? "N/A" : event.snr,
                     event.status
                 ].forEach(value => {
                     const cell = document.createElement("td");
@@ -247,8 +228,10 @@ async function refreshStatus() {
                 const details = document.createElement("details");
                 const summary = document.createElement("summary");
                 summary.textContent = "View";
+
                 const pre = document.createElement("pre");
                 pre.textContent = safeText(event.payload);
+
                 details.appendChild(summary);
                 details.appendChild(pre);
                 packetCell.appendChild(details);
@@ -277,10 +260,7 @@ setInterval(refreshStatus, 2000);
 
 
 // -----------------------------------------------------------------------------
-// Starts the web monitor.
-//
-// Registers the browser page and JSON API, then starts the HTTP server.
-// Call this once from setup() after the bridge has initialised.
+// Starts the web monitor and registers its HTTP routes.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::begin()
@@ -295,9 +275,8 @@ void WebMonitor::begin()
 
 
 // -----------------------------------------------------------------------------
-// Processes browser requests.
-//
-// This function must be called repeatedly from the main loop().
+// Processes incoming browser requests.
+// Call this regularly from the bridge loop().
 // -----------------------------------------------------------------------------
 
 void WebMonitor::update()
@@ -307,10 +286,7 @@ void WebMonitor::update()
 
 
 // -----------------------------------------------------------------------------
-// Registers the HTTP routes.
-//
-// "/" serves the monitoring page.
-// "/api/status" provides live system status and recent radio events.
+// Registers the monitoring page and JSON API.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::registerRoutes()
@@ -328,7 +304,7 @@ void WebMonitor::registerRoutes()
 
 
 // -----------------------------------------------------------------------------
-// Serves the main monitoring page.
+// Sends the HTML monitoring page to the browser.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::handleRoot()
@@ -338,10 +314,7 @@ void WebMonitor::handleRoot()
 
 
 // -----------------------------------------------------------------------------
-// Updates the system information displayed by the monitor.
-//
-// The main firmware calls this periodically with the latest network,
-// radio and resource information.
+// Updates the current system status.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::setSystemStatus(
@@ -365,9 +338,7 @@ void WebMonitor::setSystemStatus(
 
 
 // -----------------------------------------------------------------------------
-// Extracts useful fields from a received or transmitted JSON packet.
-//
-// The original packet is retained so it can be inspected in the browser.
+// Extracts useful information from a JSON radio packet.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::extractPacketInformation(
@@ -398,9 +369,21 @@ void WebMonitor::extractPacketInformation(
         event.command = document["type"] | "unknown";
     }
 
-    // Build a readable route from the packet's path array.
     JsonArrayConst path = document["path"].as<JsonArrayConst>();
 
+    // Use the first route entry as the origin if no sender exists.
+    if (event.from.length() == 0 && !path.isNull() && path.size() > 0)
+    {
+        event.from = path[0].as<String>();
+    }
+
+    // For packets transmitted by this bridge, identify br1 as sender.
+    if (event.from.length() == 0 && event.direction == "TX")
+    {
+        event.from = BRIDGE_NAME;
+    }
+
+    // Build a readable route.
     for (JsonVariantConst item : path)
     {
         if (event.route.length() > 0)
@@ -419,9 +402,7 @@ void WebMonitor::extractPacketInformation(
 
 
 // -----------------------------------------------------------------------------
-// Adds a radio event to the circular event-history buffer.
-//
-// Once the buffer is full, the oldest event is overwritten.
+// Adds a new event to the circular event-history buffer.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::storeEvent(const RadioEvent& event)
@@ -439,10 +420,7 @@ void WebMonitor::storeEvent(const RadioEvent& event)
 
 
 // -----------------------------------------------------------------------------
-// Records a radio transmission or reception.
-//
-// direction should be "TX" or "RX".
-// transmissionSuccessful is used to distinguish successful and failed TX.
+// Records a received or transmitted radio packet.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::addRadioEvent(
@@ -478,7 +456,8 @@ void WebMonitor::addRadioEvent(
 
 
 // -----------------------------------------------------------------------------
-// Converts one stored radio event into a JSON object.
+// Converts one stored event into a JSON object.
+// TX events do not have meaningful receive RSSI/SNR measurements.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::eventToJson(
@@ -492,8 +471,18 @@ void WebMonitor::eventToJson(
     output["command"] = event.command;
     output["id"] = event.messageId;
     output["route"] = event.route;
-    output["rssi"] = event.rssi;
-    output["snr"] = event.snr;
+
+    if (event.direction == "TX")
+    {
+        output["rssi"] = nullptr;
+        output["snr"] = nullptr;
+    }
+    else
+    {
+        output["rssi"] = event.rssi;
+        output["snr"] = event.snr;
+    }
+
     output["status"] = event.status;
     output["payload"] = event.payload;
 }
@@ -501,7 +490,6 @@ void WebMonitor::eventToJson(
 
 // -----------------------------------------------------------------------------
 // Creates the JSON response for the browser.
-//
 // Events are returned newest first.
 // -----------------------------------------------------------------------------
 
@@ -531,7 +519,6 @@ void WebMonitor::handleApiStatus()
 
     JsonArray eventArray = document["events"].to<JsonArray>();
 
-    // Calculate the index of the newest event.
     for (uint8_t i = 0; i < eventCount; i++)
     {
         int16_t index =

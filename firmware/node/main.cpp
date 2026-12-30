@@ -4,7 +4,7 @@
  *
  * WIO-E5 MESH NODE APPLICATION
  *
- * Integration stage 2: Legacy packet compatibility.
+ * Integration stage 3: Legacy heartbeat recognition.
  *
  * Current functionality:
  *   - Initialise the radio.
@@ -13,6 +13,7 @@
  *   - Receive LoRa packets.
  *   - Decode new mesh protocol packets.
  *   - Decode legacy JSON commands.
+ *   - Recognise legacy heartbeat packets.
  *   - Convert legacy commands into MeshMessage objects.
  *   - Pass valid messages to the mesh router.
  *   - Display routing decisions on Serial.
@@ -25,7 +26,6 @@
  * All functions are documented to make the firmware easier
  * to understand and maintain.
  */
-
 
 // ============================================================
 // 1. INCLUDES
@@ -57,11 +57,8 @@ RelayController relayController;
 
 /*
  * Older bridge packets do not contain a sender identity.
- *
  * We assign them this identity when converting them into
  * the new mesh message structure.
- *
- * New-format packets keep their own origin and sender fields.
  */
 static constexpr char LEGACY_BRIDGE_NAME[] = "bridge";
 
@@ -255,7 +252,7 @@ void initialiseMesh()
 /*
  * Convert an old-format JSON command into a MeshMessage.
  *
- * Example legacy packet:
+ * Example:
  *
  * {
  *   "to": "floor5",
@@ -265,21 +262,10 @@ void initialiseMesh()
  *   "duration": 0.25
  * }
  *
- * The old format does not contain:
- *   - Protocol version
- *   - Message type
- *   - Sender
- *   - Origin
- *   - Hop count
- *   - Route path
+ * The old format does not contain the new mesh routing
+ * information, so missing fields are supplied here.
  *
- * We supply these missing fields during conversion.
- *
- * The duration remains in seconds in message.data.
- * It will be converted into milliseconds when relay
- * command execution is implemented.
- *
- * Returns true when the legacy packet is valid.
+ * Duration remains in seconds in message.data.
  */
 bool decodeLegacyPacket(
     const String& packet,
@@ -304,7 +290,6 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    // Check that the mandatory legacy fields exist.
     JsonVariantConst idValue = document["id"];
     JsonVariantConst relayValue = document["relay"];
 
@@ -318,7 +303,6 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    // Extract the destination and command.
     String destination = document["to"].as<String>();
     String command = document["cmd"].as<String>();
 
@@ -327,7 +311,6 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    // Legacy relay numbers must be positive integers.
     if (!relayValue.is<int>())
     {
         return false;
@@ -340,7 +323,6 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    // Only the supported relay commands are accepted.
     command.toLowerCase();
 
     if (
@@ -352,14 +334,15 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    // Pulse commands must contain a positive duration.
     JsonVariantConst durationValue = document["duration"];
 
     if (command == "pulse")
     {
-        if (!durationValue.is<double>() &&
+        if (
+            !durationValue.is<double>() &&
             !durationValue.is<float>() &&
-            !durationValue.is<int>())
+            !durationValue.is<int>()
+        )
         {
             return false;
         }
@@ -372,10 +355,8 @@ bool decodeLegacyPacket(
         }
     }
 
-    // Clear the message before populating it.
     message = MeshMessage();
 
-    // Convert the legacy ID into a string.
     if (idValue.is<const char*>())
     {
         message.id = idValue.as<String>();
@@ -390,7 +371,6 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    // Populate the standard mesh message fields.
     message.version = MESH_PROTOCOL_VERSION;
     message.type = MeshMessageType::COMMAND;
 
@@ -403,17 +383,14 @@ bool decodeLegacyPacket(
     message.hops = 0;
     message.pathLength = 0;
 
-    // Preserve the logical relay number.
     message.data["relay"] = relayNumber;
 
-    // Preserve the original duration in seconds.
     if (!durationValue.isNull())
     {
         message.data["duration"] =
             durationValue.as<float>();
     }
 
-    // The converted message must pass normal mesh validation.
     if (!meshValidateMessage(message))
     {
         return false;
@@ -447,26 +424,81 @@ bool decodeLegacyPacket(
 
 
 // ============================================================
-// 10. GENERAL PACKET DECODER
+// 10. LEGACY HEARTBEAT RECOGNITION
+// ============================================================
+
+/*
+ * Recognise heartbeat packets from the older firmware.
+ *
+ * Example:
+ *
+ * {
+ *   "type": "heartbeat",
+ *   "node": "floor5",
+ *   "status": "online"
+ * }
+ *
+ * Heartbeats are informational packets. They are not commands
+ * and must never be passed to relay command processing.
+ *
+ * Returns true if a valid legacy heartbeat was recognised.
+ */
+bool handleLegacyHeartbeat(const String& packet)
+{
+    JsonDocument document;
+
+    DeserializationError error = deserializeJson(
+        document,
+        packet
+    );
+
+    if (error)
+    {
+        return false;
+    }
+
+    String packetType = document["type"] | "";
+
+    packetType.toLowerCase();
+
+    if (packetType != "heartbeat")
+    {
+        return false;
+    }
+
+    String nodeName = document["node"] | "unknown";
+    String status = document["status"] | "unknown";
+
+    if (NODE_DEBUG_ENABLED)
+    {
+        Serial.println("[HEARTBEAT] Legacy heartbeat received");
+
+        Serial.print("[HEARTBEAT] Node: ");
+        Serial.println(nodeName);
+
+        Serial.print("[HEARTBEAT] Status: ");
+        Serial.println(status);
+    }
+
+    return true;
+}
+
+
+// ============================================================
+// 11. GENERAL PACKET DECODER
 // ============================================================
 
 /*
  * Decode an incoming radio packet.
  *
- * The new mesh protocol is always tried first.
- *
- * If that fails, the legacy JSON decoder is attempted.
- *
- * This allows old and new bridges to coexist without
- * requiring the node to know which bridge transmitted
- * the packet.
+ * The new mesh protocol is tried first.
+ * Legacy JSON commands are tried second.
  */
 bool decodeIncomingPacket(
     const String& packet,
     MeshMessage& message
 )
 {
-    // First attempt: new mesh protocol.
     if (meshDecodeMessage(packet, message))
     {
         if (NODE_DEBUG_ENABLED)
@@ -477,7 +509,6 @@ bool decodeIncomingPacket(
         return true;
     }
 
-    // Second attempt: legacy JSON format.
     if (NODE_DEBUG_ENABLED)
     {
         Serial.println("[PACKET] Trying legacy JSON format");
@@ -498,16 +529,17 @@ bool decodeIncomingPacket(
 
 
 // ============================================================
-// 11. RECEIVED PACKET PROCESSING
+// 12. RECEIVED PACKET PROCESSING
 // ============================================================
 
 /*
  * Process a decoded radio packet.
  *
- * The mesh router determines whether the message is local,
- * should be forwarded, or should be ignored.
+ * Legacy heartbeats are handled separately.
+ * Valid mesh commands are passed to the mesh router.
  *
- * Actual forwarding and relay execution are added later.
+ * Actual forwarding and relay execution are not implemented
+ * in this integration stage.
  */
 void processReceivedPacket(
     const String& packet,
@@ -534,6 +566,17 @@ void processReceivedPacket(
         Serial.println(snr);
     }
 
+    // Recognise legacy heartbeat packets before command decoding.
+    if (handleLegacyHeartbeat(packet))
+    {
+        if (NODE_DEBUG_ENABLED)
+        {
+            printSeparator();
+        }
+
+        return;
+    }
+
     // Decode either the new or legacy packet format.
     MeshMessage message;
 
@@ -548,7 +591,6 @@ void processReceivedPacket(
         return;
     }
 
-    // Display the decoded mesh message information.
     if (NODE_DEBUG_ENABLED)
     {
         Serial.print("[MESH] Message ID: ");
@@ -567,7 +609,6 @@ void processReceivedPacket(
         Serial.println(meshMessageTypeName(message.type));
     }
 
-    // Let the mesh router decide what should happen.
     MeshRouteResult result = meshRouter.process(message);
 
     if (NODE_DEBUG_ENABLED)
@@ -579,31 +620,17 @@ void processReceivedPacket(
 
         printSeparator();
     }
-
-    /*
-     * IMPORTANT:
-     *
-     * The router decision is currently only displayed.
-     *
-     * We will connect:
-     *   FORWARD              -> radio transmitter
-     *   DELIVER_LOCAL        -> command manager
-     *   DELIVER_AND_FORWARD -> command manager + transmitter
-     *
-     * in the next integration stages.
-     */
 }
 
 
 // ============================================================
-// 12. RADIO RECEIVE HANDLER
+// 13. RADIO RECEIVE HANDLER
 // ============================================================
 
 /*
  * Check whether the radio has received a packet.
  *
- * The RadioDriver reads the packet and provides its RSSI
- * and SNR measurements.
+ * The RadioDriver provides the packet and its RSSI/SNR values.
  */
 void handleRadioReceive()
 {
@@ -624,7 +651,7 @@ void handleRadioReceive()
 
 
 // ============================================================
-// 13. SETUP
+// 14. SETUP
 // ============================================================
 
 /*
@@ -646,13 +673,9 @@ void setup()
     Serial.print("[SYSTEM] Starting node: ");
     Serial.println(NODE_NAME);
 
-    // Initialise the configured relay channels.
     initialiseRelays();
-
-    // Initialise the mesh routing engine.
     initialiseMesh();
 
-    // Initialise the LoRa radio.
     if (!initialiseRadio())
     {
         Serial.println("[SYSTEM] RADIO INITIALISATION FAILED");
@@ -668,7 +691,7 @@ void setup()
 
 
 // ============================================================
-// 14. MAIN LOOP
+// 15. MAIN LOOP
 // ============================================================
 
 /*
@@ -678,15 +701,12 @@ void setup()
  */
 void loop()
 {
-    // Maintain automatic relay switch-off timers.
     relayController.update();
 
-    // Check for incoming LoRa packets.
     if (radio.isReady())
     {
         handleRadioReceive();
     }
 
-    // Remove expired mesh cache entries.
     meshRouter.cleanup();
 }
