@@ -44,6 +44,16 @@ static constexpr uint32_t NODE_RELAY_MAX_PULSE_MS =
 
 
 /*
+ * Does this physical node have relay hardware?
+ *
+ * Set to false for a repeater-only node.
+ *
+ * Repeater functionality is independent of this setting.
+ */
+static constexpr bool NODE_HAS_RELAY = true;
+
+
+/*
  * Relay channel configuration.
  *
  * Fields:
@@ -55,41 +65,29 @@ static constexpr uint32_t NODE_RELAY_MAX_PULSE_MS =
  * Current configuration:
  *   Relay 1 -> D9
  *
- * To add another relay later, add another entry using
- * a verified, available GPIO pin on the selected board.
- *
- * Do not assume that arbitrary GPIO pins are safe to use
- * on the Wio-E5 Mini.
+ * For a node without relays, leave a disabled placeholder
+ * entry and set NODE_HAS_RELAY to false.
  */
 static constexpr RelayChannelConfig NODE_RELAYS[] =
 {
     { 1, D9, true, true }
 
-    // Future example, after checking the board pinout:
+    // Future examples, after checking the board pinout:
     // { 2, D3, true, true },
     // { 3, D4, true, false }
 };
 
 
 /*
- * Number of configured relay entries.
+ * Number of relay channels passed to RelayController.
  *
- * To create a node without relays:
- *
- * 1. Set NODE_RELAY_COUNT to 0.
- * 2. Leave the placeholder array entry unused.
- *
- * The relay controller will then initialise no GPIO outputs.
+ * When NODE_HAS_RELAY is false, this becomes zero.
+ * The placeholder array remains valid C++ but is not initialised.
  */
 static constexpr uint8_t NODE_RELAY_COUNT =
-    sizeof(NODE_RELAYS) / sizeof(NODE_RELAYS[0]);
-
-
-/*
- * Does this node have at least one configured relay?
- */
-static constexpr bool NODE_HAS_RELAY =
-    (NODE_RELAY_COUNT > 0);
+    NODE_HAS_RELAY
+        ? sizeof(NODE_RELAYS) / sizeof(NODE_RELAYS[0])
+        : 0;
 
 
 // ============================================================
