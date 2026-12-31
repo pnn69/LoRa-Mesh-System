@@ -10,6 +10,7 @@
 
 #include "MeshRouter.h"
 
+
 /*
  * Initialise the router for this node.
  */
@@ -25,9 +26,17 @@ void MeshRouter::begin(
     initialised = !nodeName.isEmpty();
 }
 
+
 /*
  * Process an incoming mesh message and determine what
  * this node should do with it.
+ *
+ * Duplicate detection is based on whether the cache entry
+ * existed BEFORE this packet was processed.
+ *
+ * This avoids relying on millis() timestamp comparisons,
+ * which can fail when two packets arrive during the same
+ * millisecond.
  */
 MeshRouteResult MeshRouter::process(
     const MeshMessage& incoming
@@ -40,37 +49,66 @@ MeshRouteResult MeshRouter::process(
         return result;
     }
 
+    /*
+     * Look for an existing cache entry before adding one.
+     */
     MessageCacheEntry* cacheEntry =
-        messageCache.findOrAdd(
+        messageCache.find(
             incoming.id,
             incoming.origin,
             incoming.type
         );
+
+    /*
+     * An existing entry means this message has been seen
+     * before by this node.
+     */
+    const bool duplicate = (cacheEntry != nullptr);
+
+    /*
+     * Create a cache entry for a new message.
+     */
+    if (cacheEntry == nullptr) {
+        cacheEntry = messageCache.add(
+            incoming.id,
+            incoming.origin,
+            incoming.type
+        );
+    }
 
     if (cacheEntry == nullptr) {
         result.action = MeshRouteAction::REJECT;
         return result;
     }
 
-    result.duplicate =
-        cacheEntry->lastSeenAt != cacheEntry->createdAt;
+    result.duplicate = duplicate;
 
+    /*
+     * Update the last-seen timestamp.
+     */
     messageCache.markSeen(cacheEntry);
 
+    /*
+     * ACK messages use reverse-route processing.
+     */
     if (incoming.type == MeshMessageType::ACK) {
         return processAck(
             incoming,
             cacheEntry,
-            result.duplicate
+            duplicate
         );
     }
 
+    /*
+     * All other message types use normal routing.
+     */
     return processForwardableMessage(
         incoming,
         cacheEntry,
-        result.duplicate
+        duplicate
     );
 }
+
 
 /*
  * Process an ACK travelling backwards along its
@@ -85,9 +123,10 @@ MeshRouteResult MeshRouter::processAck(
     result.message = incoming;
     result.duplicate = duplicate;
 
-    if (incoming.pathLength < 2 ||
-        incoming.ackPos >= incoming.pathLength - 1) {
-
+    if (
+        incoming.pathLength < 2 ||
+        incoming.ackPos >= incoming.pathLength - 1
+    ) {
         result.action = MeshRouteAction::REJECT;
         return result;
     }
@@ -97,7 +136,10 @@ MeshRouteResult MeshRouter::processAck(
         return result;
     }
 
-    if (incoming.from != incoming.path[incoming.ackPos + 1]) {
+    if (
+        incoming.from !=
+        incoming.path[incoming.ackPos + 1]
+    ) {
         result.action = MeshRouteAction::REJECT;
         return result;
     }
@@ -119,6 +161,7 @@ MeshRouteResult MeshRouter::processAck(
      * Move one position backwards along the route.
      */
     result.message.ackPos--;
+
     result.message.to =
         result.message.path[result.message.ackPos];
 
@@ -128,6 +171,7 @@ MeshRouteResult MeshRouter::processAck(
 
     return result;
 }
+
 
 /*
  * Process commands, heartbeats and other forwardable
@@ -205,9 +249,10 @@ MeshRouteResult MeshRouter::processForwardableMessage(
     /*
      * Enforce hop and route length limits.
      */
-    if (incoming.hops >= MESH_MAX_HOPS ||
-        incoming.pathLength >= MESH_MAX_PATH_LENGTH) {
-
+    if (
+        incoming.hops >= MESH_MAX_HOPS ||
+        incoming.pathLength >= MESH_MAX_PATH_LENGTH
+    ) {
         result.action = MeshRouteAction::REJECT;
         return result;
     }
@@ -234,6 +279,7 @@ MeshRouteResult MeshRouter::processForwardableMessage(
     return result;
 }
 
+
 /*
  * Check whether a message is addressed to this node.
  */
@@ -242,6 +288,7 @@ bool MeshRouter::isAddressedToThisNode(
 ) const {
     return message.to == nodeName;
 }
+
 
 /*
  * Check whether a message is a broadcast.
@@ -253,12 +300,14 @@ bool MeshRouter::isBroadcastMessage(
            message.to == "broadcast";
 }
 
+
 /*
  * Clean expired cache entries.
  */
 void MeshRouter::cleanup() {
     messageCache.cleanup();
 }
+
 
 /*
  * Change repeater configuration at runtime.
@@ -267,12 +316,14 @@ void MeshRouter::setRepeaterEnabled(bool enabled) {
     repeaterEnabled = enabled;
 }
 
+
 /*
  * Return whether repeater mode is enabled.
  */
 bool MeshRouter::isRepeaterEnabled() const {
     return repeaterEnabled;
 }
+
 
 /*
  * Return this router's node name.
@@ -281,12 +332,14 @@ const String& MeshRouter::getNodeName() const {
     return nodeName;
 }
 
+
 /*
  * Return the number of occupied cache entries.
  */
 uint8_t MeshRouter::getCacheSize() const {
     return messageCache.size();
 }
+
 
 /*
  * Mark a message as successfully transmitted.
@@ -308,6 +361,7 @@ void MeshRouter::markForwarded(
     }
 }
 
+
 /*
  * Mark a locally addressed command as executed.
  */
@@ -326,6 +380,7 @@ void MeshRouter::markExecuted(
     }
 }
 
+
 /*
  * Mark a command as acknowledged by its destination.
  */
@@ -343,6 +398,7 @@ void MeshRouter::markAckSeen(
         messageCache.markAckSeen(entry);
     }
 }
+
 
 /*
  * Give the application access to the cache.
