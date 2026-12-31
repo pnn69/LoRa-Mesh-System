@@ -1,4 +1,3 @@
-
 # LoRa Mesh System — Test Plan
 
 ## 1. Purpose
@@ -16,9 +15,9 @@ has been confirmed by a build result or hardware test.
 
 - ESP32 TTGO T-Beam V1.0 bridge
 - SeeedStudio Wio-E5 Mini node A — floor1
-- SeeedStudio Wio-E5 Mini node B — planned upgraded node
+- SeeedStudio Wio-E5 Mini node B — floor3
 - SeeedStudio Wio-E5 Mini node C — planned upgraded node
-- Existing floor5 node — currently running legacy firmware
+- Existing floor5 node — legacy firmware / upgrade pending
 - Optional Wio-E5 mailbox — future development
 
 ## 3. Protocol tests
@@ -104,16 +103,17 @@ has been confirmed by a build result or hardware test.
 
 - [x] Build the forwarding queue successfully.
 - [x] Initialise the forwarding queue on floor1.
-- [ ] Queue a message for forwarding.
-- [ ] Apply the configured random forwarding delay.
-- [ ] Forward a message not addressed to the local node.
+- [x] Forward a command through floor3 to floor1.
+- [x] Confirm multi-hop command delivery.
+- [x] Confirm a multi-hop ACK returns through floor3 to the bridge.
+- [ ] Apply the configured random forwarding delay in a separate test.
 - [ ] Confirm the local node is added to the route path.
 - [ ] Confirm the hop count increases by one.
-- [ ] Confirm the sender field is updated.
+- [ ] Confirm the sender field is updated at each forwarding node.
 - [ ] Confirm forwarding is disabled when repeater mode is off.
 - [ ] Confirm a message at the hop limit is not forwarded.
 - [ ] Confirm a routing loop is rejected.
-- [ ] Verify forwarding between two nodes running the new firmware.
+- [ ] Verify forwarding between three upgraded nodes.
 
 Note: The existing floor5 node still runs legacy firmware.
 Its forwarding behaviour does not verify the new ForwardQueue.
@@ -141,14 +141,17 @@ Its forwarding behaviour does not verify the new ForwardQueue.
 
 Use this example route:
 
-bridge -> nodeA -> nodeB -> nodeC
+bridge -> floor3 -> floor1
 
 - [x] Generate an accepted ACK after a valid relay command.
 - [x] Transmit an ACK from floor1.
 - [x] Confirm the bridge receives an ACK from floor1.
-- [ ] Confirm nodeC can create an ACK addressed to nodeB.
-- [ ] Confirm nodeB forwards the ACK to nodeA.
-- [ ] Confirm nodeA forwards the ACK to the bridge.
+- [x] Forward the ACK through floor3 to the bridge.
+- [x] Confirm the ACK retains the original route path.
+- [x] Confirm the bridge publishes the ACK under the original
+      destination node's MQTT topic.
+- [x] Confirm floor1's ACK is published to
+      `lorabridge/ack/floor1`.
 - [ ] Confirm ack_pos decreases at each forwarding node.
 - [ ] Confirm the sender field is updated at each forwarding node.
 - [ ] Reject an ACK with an inconsistent sender and route.
@@ -168,116 +171,4 @@ These tests connect the mesh router to the physical radio driver.
 - [x] Send a message through one node running the new firmware.
 - [x] Send a message through two nodes running the new firmware.
 - [x] Receive an ACK after multi-hop forwarding.
-- [ ] Confirm a failed radio transmission does not mark a message
-      as successfully forwarded.
-- [x] Confirm a successful forwarding transmission marks the
-      message as forwarded.
-- [x] Confirm duplicate packets do not execute commands twice.
-
-## 7. Relay tests
-
-These tests use the relay controller and physical relay output.
-
-- [x] Activate relay 1 using a valid pulse command.
-- [x] Confirm the configured relay command is accepted.
-- [x] Test a 0.25-second relay pulse.
-- [x] Confirm duplicate commands do not activate the relay twice.
-- [ ] Confirm the relay output is active HIGH during activation.
-- [ ] Confirm the relay returns to inactive LOW.
-- [ ] Reject a relay command on a node without relay hardware.
-- [ ] Reject a relay pulse longer than the configured maximum.
-- [ ] Confirm `on` activates the relay.
-- [ ] Confirm `off` switches the relay off.
-- [ ] Confirm the maximum activation timeout works.
-- [ ] Test multiple relay channels independently.
-
-## 8. Bridge and MQTT tests
-
-- [x] Initialise the T-Beam SX1276 radio.
-- [x] Connect the bridge to Wi-Fi.
-- [x] Connect the bridge to MQTT.
-- [x] Start the bridge web monitor.
-- [x] Display received radio traffic.
-- [x] Display RSSI and SNR.
-- [x] Receive an ACK from floor1.
-- [x] Display Amsterdam local timestamps.
-- [x] Send a command from Home Assistant through `lorabridge/tx`.
-- [x] Confirm the command reaches its destination node.
-- [x] Confirm the ACK is published to `lorabridge/ack/<node>`.
-- [x] Confirm node events are published to `lorabridge/rx/<node>`.
-- [x] Verify bridge status publication.
-- [x] Verify bridge OTA update.
-
-## 9. Battery and mailbox tests
-
-These tests require the mailbox firmware to be implemented.
-
-- [ ] Wake the mailbox from sleep.
-- [ ] Send a message.
-- [ ] Wait for an acknowledgement.
-- [ ] Return to sleep after successful delivery.
-- [ ] Handle an acknowledgement timeout.
-- [ ] Confirm battery voltage is reported correctly.
-- [ ] Confirm the mailbox does not act as an always-on repeater.
-- [ ] Verify Domoticz MQTT event publication.
-
-## 10. Final acceptance criteria
-
-The mesh system is ready for release only when:
-
-- [ ] All protocol tests pass.
-- [ ] All cache tests pass.
-- [ ] All router tests pass.
-- [ ] Reverse ACK routing works across multiple hops.
-- [ ] Duplicate commands cannot execute twice within the
-      supported duplicate-cache lifetime.
-- [ ] Failed transmissions can be retried.
-- [ ] Relay safety limits work.
-- [ ] Mailbox sleep and wake behaviour works.
-- [ ] Bridge MQTT command integration works.
-- [ ] Domoticz integration works.
-- [ ] All three PlatformIO firmware environments build successfully.
-
-## 11. Test records
-
-Record each significant test with:
-
-- Test date
-- Firmware version
-- Hardware used
-- Test name
-- PASS or FAIL
-- Observed behaviour
-- Notes or corrective action
-
-### Confirmed hardware test record
-
-**Node:** floor1  
-**Hardware:** SeeedStudio Wio-E5 Mini  
-**Radio:** 868.4 MHz, SF7, 20 dBm
-
-**Relay command test:**
-- Received legacy JSON pulse command.
-- Converted the packet to a mesh command.
-- Accepted relay 1 pulse for 0.25 seconds.
-- Transmitted an accepted ACK.
-
-**Duplicate command test:**
-- Received the same command again through floor5.
-- Detected the duplicate.
-- Did not execute the relay command again.
-- Retransmitted the saved ACK.
-
-**Bridge test:**
-- Wi-Fi connected.
-- MQTT connected.
-- LoRa radio ready.
-- ACK received from floor1.
-- Web monitor displayed radio traffic, RSSI and SNR.
-- Amsterdam local timestamps verified.
-
-**Still pending:**
-- Forwarding between two nodes running the new firmware.
-- Multi-hop reverse ACK routing using the new firmware.
-- Full Home Assistant command-to-ACK test.
-- Mailbox firmware tests.
+- [ ] Confirm
