@@ -222,12 +222,17 @@ void MessageCache::markForwarded(MessageCacheEntry* entry) {
 }
 
 /*
- * Remove entries that have not been seen within the expiry time.
+ * Remove expired cache entries.
  *
- * Unsigned subtraction makes this safe across millis() rollover,
- * provided the expiry interval remains below half the timer range.
+ * Commands that have not yet executed are protected.
+ * This prevents a pending command from being forgotten
+ * and accidentally executed again when it is received.
+ *
+ * Unsigned subtraction is safe across millis() rollover,
+ * provided the expiry interval is below half the timer range.
  */
 void MessageCache::cleanup() {
+
     const uint32_t now = millis();
 
     for (uint8_t i = 0; i < MESH_CACHE_CAPACITY; i++) {
@@ -238,6 +243,17 @@ void MessageCache::cleanup() {
             continue;
         }
 
+        /*
+         * Keep commands that have not yet been executed.
+         */
+        if (entry.type == MeshMessageType::COMMAND &&
+            !entry.executed) {
+            continue;
+        }
+
+        /*
+         * Expire other entries after the configured timeout.
+         */
         if ((uint32_t)(now - entry.lastSeenAt) >=
             MESH_CACHE_EXPIRY_MS) {
 
