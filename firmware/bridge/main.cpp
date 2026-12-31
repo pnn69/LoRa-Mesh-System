@@ -665,8 +665,6 @@ static void processCommandQueue()
     Serial.println(command);
 
     bool txSuccess = radio.transmit(command);
-
-    // Record the transmission attempt in the web monitor.
     webMonitor.addRadioEvent(
         "TX",
         command,
@@ -674,6 +672,7 @@ static void processCommandQueue()
         0.0f,
         txSuccess
     );
+
 
     if (!txSuccess)
     {
@@ -755,6 +754,102 @@ void publishReceivedPacketToMQTT(const String& packet)
     Serial.println(topic);
 }
 
+// ============================================================
+// BRIDGE IDENTITY ANNOUNCEMENT
+// ============================================================
+
+// Repeat the bridge announcement every 30 minutes.
+static constexpr uint32_t BRIDGE_ANNOUNCEMENT_INTERVAL_MS =
+    30UL * 60UL * 1000UL;
+
+static uint32_t lastBridgeAnnouncement = 0;
+
+
+/*
+ * Broadcast the bridge identity to all mesh nodes.
+ *
+ * Nodes can recognise this message by checking:
+ * - Message type: EVENT
+ * - data.role: bridge
+ * - data.event: bridge_announce
+ *
+ * The message uses the normal mesh JSON protocol.
+ */
+static void announceBridgeIdentity()
+{
+    if (!radio.isReady())
+    {
+        return;
+    }
+
+    MeshMessage message;
+
+    message.type = MeshMessageType::EVENT;
+
+    message.id =
+        String(BRIDGE_NAME) +
+        "-announce-" +
+        String(millis());
+
+    message.from = BRIDGE_NAME;
+    message.origin = BRIDGE_NAME;
+    message.to = "all";
+
+    message.hops = 0;
+
+    // The bridge is the first entry in the route.
+    if (!meshAddPathNode(message, String(BRIDGE_NAME)))
+    {
+        Serial.println("[BRIDGE] Could not create announcement route");
+        return;
+    }
+
+    // Explicitly identify this sender as a bridge.
+    message.data["role"] = "bridge";
+    message.data["event"] = "bridge_announce";
+
+    String packet;
+
+    if (!meshEncodeMessage(message, packet))
+    {
+        Serial.println("[BRIDGE] Could not encode identity announcement");
+        return;
+    }
+
+    Serial.println("[BRIDGE] Broadcasting bridge identity");
+
+    bool success = radio.transmit(packet);
+
+
+    if (success)
+    {
+        Serial.println("[BRIDGE] Identity announcement sent");
+        lastBridgeAnnouncement = millis();
+    }
+    else
+    {
+        Serial.print("[BRIDGE] Announcement failed. Error: ");
+        Serial.println(radio.getLastError());
+
+        // Avoid repeatedly retrying every loop iteration.
+        lastBridgeAnnouncement = millis();
+    }
+}
+
+
+/*
+ * Send another identity announcement when its interval expires.
+ */
+static void updateBridgeAnnouncement()
+{
+    uint32_t now = millis();
+
+    if (now - lastBridgeAnnouncement >=
+        BRIDGE_ANNOUNCEMENT_INTERVAL_MS)
+    {
+        announceBridgeIdentity();
+    }
+}
 
 // ============================================================
 // RADIO RECEIVE HANDLER
@@ -829,17 +924,18 @@ void setup()
     delay(1500);
 
     bool radioReady = initialiseRadio();
-
+    
     if (!radioReady)
     {
         Serial.println("[SYSTEM] Radio unavailable");
-
+        
         while (true)
         {
             delay(1000);
         }
     }
-
+    
+    announceBridgeIdentity();
     Serial.println();
     Serial.println("[SYSTEM] Starting network services");
 
@@ -923,6 +1019,8 @@ void loop()
 
     // Transmit queued Home Assistant commands.
     processCommandQueue();
+
+    updateBridgeAnnouncement();
 
     delay(2);
 }

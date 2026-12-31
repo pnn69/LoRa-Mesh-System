@@ -54,7 +54,6 @@ RelayController relayController;
 ForwardQueue forwardQueue;
 LedController ledController;
 
-
 // ============================================================
 // 3. LEGACY COMPATIBILITY
 // ============================================================
@@ -64,6 +63,29 @@ LedController ledController;
  * We assign this identity when converting legacy packets.
  */
 static constexpr char LEGACY_BRIDGE_NAME[] = "bridge";
+
+// ============================================================
+// 3A. BRIDGE IDENTITY AND HEARTBEAT CONFIGURATION
+// ============================================================
+
+// Default bridge used until another bridge announces itself.
+static String learnedBridgeName = "br1";
+
+// Send a heartbeat every 12 hours.
+static constexpr uint32_t HEARTBEAT_INTERVAL_MS =
+    12UL * 60UL * 60UL * 1000UL;
+
+// Timestamp of the last heartbeat transmission.
+static uint32_t lastHeartbeatTime = 0;
+
+// Heartbeat transmission becomes available after radio startup.
+static bool heartbeatInitialised = false;
+// Retry a failed heartbeat after 60 seconds.
+static constexpr uint32_t HEARTBEAT_RETRY_INTERVAL_MS =
+    60UL * 1000UL;
+
+// Indicates whether the previous heartbeat transmission failed.
+static bool heartbeatRetryPending = false;
 
 
 // ============================================================
@@ -181,6 +203,118 @@ bool initialiseRadio()
         Serial.print(config.outputPowerDbm);
         Serial.println(" dBm");
     }
+
+    return true;
+}
+
+
+// ============================================================
+// 6A. NODE HEARTBEAT
+// ============================================================
+
+/*
+ * Send a heartbeat to the currently learned bridge.
+ *
+ * The bridge name defaults to "br1" and can be updated
+ * when this node receives an announcement from another bridge.
+ */
+bool sendNodeHeartbeat()
+{
+    if (!radio.isReady())
+    {
+        return false;
+    }
+
+    MeshMessage heartbeat;
+
+    heartbeat.version = MESH_PROTOCOL_VERSION;
+    heartbeat.type = MeshMessageType::HEARTBEAT;
+
+    heartbeat.id =
+        String(NODE_NAME) + "-heartbeat-" + String(millis());
+
+    heartbeat.from = NODE_NAME;
+    heartbeat.origin = NODE_NAME;
+    heartbeat.to = learnedBridgeName;
+
+    heartbeat.status = "online";
+    heartbeat.count = millis() / 1000UL;
+
+    if (!meshAddPathNode(heartbeat, String(NODE_NAME)))
+    {
+        Serial.println("[HEARTBEAT] Could not create route");
+        return false;
+    }
+
+    String packet;
+
+    if (!meshEncodeMessage(heartbeat, packet))
+    {
+        Serial.println("[HEARTBEAT] Encoding failed");
+        return false;
+    }
+
+    Serial.print("[HEARTBEAT] Sending to bridge: ");
+    Serial.println(learnedBridgeName);
+
+    bool success = radio.transmit(packet);
+
+    // Record the attempt, even if transmission fails.
+    // This prevents repeated attempts on every loop iteration.
+    lastHeartbeatTime = millis();
+    heartbeatInitialised = true;
+
+    if (success)
+    {
+        heartbeatRetryPending = false;
+        Serial.println("[HEARTBEAT] Transmission successful");
+    }
+    else
+    {
+        heartbeatRetryPending = true;
+        Serial.println("[HEARTBEAT] Transmission failed");
+    }
+
+    return success;
+}
+
+
+/*
+ * Check whether a mesh event announces a bridge.
+ *
+ * The bridge identity comes from origin, not from:
+ *   from - which may change when a repeater forwards it.
+ *
+ * Only an explicit bridge announcement can change the
+ * currently learned bridge identity.
+ */
+bool handleBridgeAnnouncement(const MeshMessage& message)
+{
+    if (message.type != MeshMessageType::EVENT)
+    {
+        return false;
+    }
+
+    String role = message.data["role"] | "";
+    String event = message.data["event"] | "";
+
+    if (role != "bridge" || event != "bridge_announce")
+    {
+        return false;
+    }
+
+    if (
+        message.origin.isEmpty() ||
+        message.to != "all"
+    )
+    {
+        return false;
+    }
+
+    learnedBridgeName = message.origin;
+
+    Serial.print("[BRIDGE] Bridge identity learned: ");
+    Serial.println(learnedBridgeName);
 
     return true;
 }
@@ -1202,6 +1336,22 @@ void processReceivedPacket(
         return;
     }
 
+
+    // Learn the bridge identity from an accepted announcement.
+    if (
+        !result.duplicate &&
+        (
+            result.action == MeshRouteAction::DELIVER_LOCAL ||
+            result.action == MeshRouteAction::DELIVER_AND_FORWARD
+        )
+    )
+    {
+        handleBridgeAnnouncement(result.message);
+    }
+
+    
+
+
     // Handle an ACK that has reached its destination.
     if (
         result.message.type == MeshMessageType::ACK &&
@@ -1310,6 +1460,9 @@ void setup()
 
     Serial.println("[SYSTEM] Node initialisation complete");
     Serial.println("[SYSTEM] Listening for LoRa packets");
+
+    // Send the first heartbeat immediately after startup.
+    sendNodeHeartbeat();
 }
 
 
@@ -1353,6 +1506,22 @@ void setup()
     if (radio.isReady())
     {
         processForwardQueue();
+    }
+    /*
+     * Send a heartbeat every 12 hours.
+     * If transmission fails, retry after 60 seconds.
+     */
+    uint32_t heartbeatInterval = heartbeatRetryPending
+        ? HEARTBEAT_RETRY_INTERVAL_MS
+        : HEARTBEAT_INTERVAL_MS;
+
+    if (
+        radio.isReady() &&
+        heartbeatInitialised &&
+        millis() - lastHeartbeatTime >= heartbeatInterval
+    )
+    {
+        sendNodeHeartbeat();
     }
 
     meshRouter.cleanup();
