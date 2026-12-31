@@ -165,14 +165,14 @@ These tests connect the mesh router to the physical radio driver.
 - [x] Receive a legacy packet forwarded by the old floor5 node.
 - [x] Transmit an ACK from floor1.
 - [x] Confirm the bridge receives the ACK.
-- [ ] Send a message through one node running the new firmware.
-- [ ] Send a message through two nodes running the new firmware.
-- [ ] Receive an ACK after multi-hop forwarding.
+- [x] Send a message through one node running the new firmware.
+- [x] Send a message through two nodes running the new firmware.
+- [x] Receive an ACK after multi-hop forwarding.
 - [ ] Confirm a failed radio transmission does not mark a message
       as successfully forwarded.
-- [ ] Confirm a successful forwarding transmission marks the
+- [x] Confirm a successful forwarding transmission marks the
       message as forwarded.
-- [ ] Confirm duplicate packets do not execute commands twice.
+- [x] Confirm duplicate packets do not execute commands twice.
 
 ## 7. Relay tests
 

@@ -19,7 +19,7 @@
 // 1. NODE IDENTITY
 // ============================================================
 
-static constexpr char NODE_NAME[] = "floor1";
+static constexpr char NODE_NAME[] = "floor3";
 
 
 // ============================================================
@@ -50,7 +50,7 @@ static constexpr uint32_t NODE_RELAY_MAX_PULSE_MS =
  *
  * Repeater functionality is independent of this setting.
  */
-static constexpr bool NODE_HAS_RELAY = true;
+static constexpr bool NODE_HAS_RELAY = false;
 
 
 /*
