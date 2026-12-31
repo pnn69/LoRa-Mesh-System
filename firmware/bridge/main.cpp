@@ -32,7 +32,7 @@
 #include "WebMonitor.h"
 #include "TimeManager.h"
 #include "secrets.h"
-
+#include "../common/MeshProtocol.h"
 
 
 // ============================================================
@@ -689,6 +689,73 @@ static void processCommandQueue()
 }
 
 
+// Publish a received LoRa mesh packet to the correct Home Assistant MQTT topic.
+//
+// ACK packets are published under the original destination node's name.
+// The last node in the ACK path is the node that originally received
+// the command. This is important when an ACK returns through a repeater.
+//
+// Other packets are published under the name of the node that transmitted them.
+void publishReceivedPacketToMQTT(const String& packet)
+{
+    MeshMessage message;
+
+    // Decode the received JSON packet.
+    if (!meshDecodeMessage(packet, message))
+    {
+        Serial.println("[MQTT] Received LoRa packet is not a valid mesh message");
+        return;
+    }
+
+    String topicNode;
+
+    // ACK: use the last node in the original command route.
+    if (message.type == MeshMessageType::ACK)
+    {
+        if (message.pathLength == 0)
+        {
+            Serial.println("[MQTT] ACK has no route path; cannot determine destination");
+            return;
+        }
+
+        topicNode = message.path[message.pathLength - 1];
+
+        Serial.print("[MQTT] ACK destination node: ");
+        Serial.println(topicNode);
+    }
+    else
+    {
+        // Heartbeats, events and other packets use their transmitting node.
+        topicNode = message.from;
+    }
+
+    // We need a node name to construct the MQTT topic.
+    if (topicNode.length() == 0)
+    {
+        Serial.println("[MQTT] Cannot publish packet: node name is empty");
+        return;
+    }
+
+    String topic;
+
+    if (message.type == MeshMessageType::ACK)
+    {
+        topic = String(MQTT_TOPIC_ACK_PREFIX) + topicNode;
+    }
+    else
+    {
+        topic = String(MQTT_TOPIC_RX_PREFIX) + topicNode;
+    }
+
+    // Publish the original JSON packet without changing its contents.
+    bool published = mqtt.publish(topic.c_str(), packet.c_str());
+
+    Serial.print("[MQTT] ");
+    Serial.print(published ? "Published: " : "Publish failed: ");
+    Serial.println(topic);
+}
+
+
 // ============================================================
 // RADIO RECEIVE HANDLER
 // ============================================================
@@ -696,8 +763,8 @@ static void processCommandQueue()
 /*
  * Check for a received LoRa packet and print its details.
  *
- * The received packet, RSSI and SNR are also passed to
- * WebMonitor for display in the browser.
+ * The packet is recorded in the LoRa monitor and forwarded
+ * to Home Assistant through MQTT.
  */
 static void handleRadioReceive()
 {
@@ -729,7 +796,7 @@ static void handleRadioReceive()
     Serial.print(snr, 2);
     Serial.println(" dB");
 
-    // Record the received packet and its radio signal values.
+    // Record the received packet in the LoRa web monitor.
     webMonitor.addRadioEvent(
         "RX",
         packet,
@@ -737,6 +804,9 @@ static void handleRadioReceive()
         snr,
         true
     );
+
+    // Forward the packet to the appropriate MQTT topic.
+    publishReceivedPacketToMQTT(packet);
 
     Serial.println("----------------------------------------");
 }
