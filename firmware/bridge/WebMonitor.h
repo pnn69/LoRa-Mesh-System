@@ -6,27 +6,12 @@
 #include <ArduinoJson.h>
 #include <time.h>
 
-// -----------------------------------------------------------------------------
-// WebMonitor
-//
-// Handles the bridge's web-based monitoring page.
-//
-// The monitor has its own HTTP server, status information and event history.
-// The main firmware reports radio and network events to this class.
-// -----------------------------------------------------------------------------
-
 class WebMonitor
 {
 public:
-
-    // Starts the HTTP server and registers the web page and API endpoints.
     void begin();
-
-    // Processes incoming browser requests.
-    // Call this regularly from the main loop().
     void update();
 
-    // Updates the current Wi-Fi, MQTT and radio status information.
     void setSystemStatus(
         bool wifiConnected,
         const String& ipAddress,
@@ -37,7 +22,6 @@ public:
         uint32_t freeHeap
     );
 
-    // Records a received or transmitted radio packet in the event history.
     void addRadioEvent(
         const String& direction,
         const String& payload,
@@ -46,12 +30,20 @@ public:
         bool transmissionSuccessful
     );
 
+    // Records an actual MQTT receive or publish event.
+    void addMqttEvent(
+        const char* direction,
+        const char* topic,
+        const uint8_t* payload,
+        unsigned int length,
+        bool success
+    );
+
 private:
-
-    // Maximum number of radio events retained in memory.
     static constexpr uint8_t EVENT_HISTORY_SIZE = 20;
+    static constexpr uint8_t MQTT_HISTORY_SIZE = 20;
+    static constexpr uint16_t MQTT_PAYLOAD_LIMIT = 160;
 
-    // Data stored for one radio event.
     struct RadioEvent
     {
         time_t timestamp = 0;
@@ -71,10 +63,19 @@ private:
         String payload;
     };
 
-    // HTTP server listening on port 80.
+    struct MqttEvent
+    {
+        time_t timestamp = 0;
+        bool timestampValid = false;
+
+        String direction;
+        String topic;
+        String payload;
+        String status;
+    };
+
     WebServer server{80};
 
-    // Current system status.
     bool wifiConnected = false;
     bool mqttConnected = false;
     bool radioReady = false;
@@ -85,33 +86,33 @@ private:
     uint32_t uptimeSeconds = 0;
     uint32_t freeHeap = 0;
 
-    // Circular event-history buffer.
     RadioEvent events[EVENT_HISTORY_SIZE];
-
     uint8_t nextEventIndex = 0;
     uint8_t eventCount = 0;
 
-    // Registers the available HTTP endpoints.
+    MqttEvent mqttEvents[MQTT_HISTORY_SIZE];
+    uint8_t nextMqttEventIndex = 0;
+    uint8_t mqttEventCount = 0;
+
     void registerRoutes();
-
-    // Serves the main monitoring page.
     void handleRoot();
-
-    // Serves the current status and event history as JSON.
+    void handleMqttPage();
     void handleApiStatus();
+    void handleApiMqtt();
 
-    // Adds a new event to the circular history buffer.
     void storeEvent(const RadioEvent& event);
-
-    // Extracts useful information from a JSON radio packet.
     void extractPacketInformation(
         RadioEvent& event,
         const String& payload
     );
 
-    // Converts an event to JSON for the browser.
     void eventToJson(
         JsonObject output,
         const RadioEvent& event
+    ) const;
+
+    void mqttEventToJson(
+        JsonObject output,
+        const MqttEvent& event
     ) const;
 };

@@ -361,12 +361,32 @@ static bool initialiseWiFi()
  *
  * This does not require an active Wi-Fi connection.
  */
+
 static bool initialiseMQTT()
 {
     Serial.println();
     Serial.println("[MQTT] Configuring MQTT controller...");
 
+    // Register the existing Home Assistant message handler.
     mqtt.setMessageCallback(onMqttMessage);
+
+    // Send MQTT traffic information to the web monitor.
+    mqtt.setTrafficCallback(
+        [](const char* direction,
+           const char* topic,
+           const uint8_t* payload,
+           unsigned int length,
+           bool success)
+        {
+            webMonitor.addMqttEvent(
+                direction,
+                topic,
+                payload,
+                length,
+                success
+            );
+        }
+    );
 
     bool configured = mqtt.begin(
         MQTT_BROKER,
@@ -388,6 +408,7 @@ static bool initialiseMQTT()
 
     return true;
 }
+
 
 
 // ============================================================

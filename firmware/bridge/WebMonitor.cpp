@@ -5,9 +5,22 @@
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <cstring>
 
 // -----------------------------------------------------------------------------
-// Web monitor HTML page
+// Navigation bar shared by the monitoring pages.
+// -----------------------------------------------------------------------------
+
+static const char NAVIGATION_HTML[] PROGMEM = R"rawliteral(
+<div class="navigation">
+    <a href="/">LoRa Monitor</a>
+    <a href="/mqtt">MQTT Monitor</a>
+</div>
+)rawliteral";
+
+
+// -----------------------------------------------------------------------------
+// Existing LoRa monitor page.
 // -----------------------------------------------------------------------------
 
 static const char MONITOR_HTML[] PROGMEM = R"rawliteral(
@@ -76,6 +89,23 @@ pre {
 }
 .table-wrap { overflow-x: auto; }
 .small { font-size: 12px; color: #aab8c2; }
+.navigation {
+    display: flex;
+    gap: 10px;
+    margin: 14px 0;
+}
+.navigation a, button {
+    display: inline-block;
+    background: #29475c;
+    color: #ffffff;
+    text-decoration: none;
+    border: 0;
+    border-radius: 6px;
+    padding: 10px 14px;
+    cursor: pointer;
+    font-size: 14px;
+}
+.navigation a:hover, button:hover { background: #38617d; }
 </style>
 </head>
 
@@ -83,6 +113,11 @@ pre {
 
 <h1>LoRa Mesh Bridge</h1>
 <p class="small">Bridge monitoring and radio traffic</p>
+
+<div class="navigation">
+    <a href="/">LoRa Monitor</a>
+    <a href="/mqtt">MQTT Monitor</a>
+</div>
 
 <div class="card">
     <h2>System status</h2>
@@ -261,6 +296,226 @@ setInterval(refreshStatus, 2000);
 
 
 // -----------------------------------------------------------------------------
+// MQTT monitor page.
+// This page has its own history and does not modify the LoRa event history.
+// -----------------------------------------------------------------------------
+
+static const char MQTT_MONITOR_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="UTF-8">
+<title>MQTT Bridge Monitor</title>
+
+<style>
+body {
+    font-family: Arial, sans-serif;
+    background: #101820;
+    color: #eeeeee;
+    margin: 0;
+    padding: 16px;
+}
+h1 { margin-top: 0; }
+h2 {
+    font-size: 19px;
+    border-bottom: 1px solid #405060;
+    padding-bottom: 8px;
+}
+.card {
+    background: #1c2b36;
+    border-radius: 8px;
+    padding: 14px;
+    margin-bottom: 14px;
+}
+.navigation {
+    display: flex;
+    gap: 10px;
+    margin: 14px 0;
+}
+.navigation a, button {
+    display: inline-block;
+    background: #29475c;
+    color: #ffffff;
+    text-decoration: none;
+    border: 0;
+    border-radius: 6px;
+    padding: 10px 14px;
+    cursor: pointer;
+    font-size: 14px;
+}
+.navigation a:hover, button:hover { background: #38617d; }
+button.danger { background: #803b3b; }
+button.danger:hover { background: #a64b4b; }
+.good { color: #42d392; }
+.bad { color: #ff7777; }
+.small { font-size: 12px; color: #aab8c2; }
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+th, td {
+    padding: 9px 7px;
+    text-align: left;
+    border-bottom: 1px solid #405060;
+    vertical-align: top;
+}
+th { color: #9fc5df; }
+pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+    background: #101820;
+    padding: 8px;
+    border-radius: 5px;
+}
+.table-wrap { overflow-x: auto; }
+</style>
+</head>
+
+<body>
+
+<h1>MQTT Bridge Monitor</h1>
+<p class="small">MQTT messages received from and published by this bridge</p>
+
+<div class="navigation">
+    <a href="/">LoRa Monitor</a>
+    <a href="/mqtt">MQTT Monitor</a>
+</div>
+
+<div class="card">
+    <h2>MQTT status</h2>
+    <p>
+        Connection:
+        <strong id="mqttStatus">Waiting...</strong>
+    </p>
+    <p class="small">
+        Showing the latest 20 MQTT events. Times are Amsterdam local time.
+        Payloads are limited to 160 characters in this history.
+    </p>
+</div>
+
+<div class="card">
+    <h2>Recent MQTT traffic</h2>
+    <p>
+        <button class="danger" onclick="clearLog()">Clear Log</button>
+    </p>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Direction</th>
+                    <th>Topic</th>
+                    <th>Status</th>
+                    <th>Payload</th>
+                </tr>
+            </thead>
+            <tbody id="mqttEvents">
+                <tr><td colspan="5">Waiting for MQTT events...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<p class="small" id="updated">Waiting for status...</p>
+
+<script>
+function safeText(value) {
+    return value === undefined || value === null ? "-" : String(value);
+}
+
+async function refreshMqtt() {
+    try {
+        const response = await fetch("/api/mqtt");
+        if (!response.ok) throw new Error("HTTP " + response.status);
+
+        const data = await response.json();
+
+        const status = document.getElementById("mqttStatus");
+        status.textContent = data.connected ? "Connected" : "Disconnected";
+        status.className = data.connected ? "good" : "bad";
+
+        const tbody = document.getElementById("mqttEvents");
+        tbody.replaceChildren();
+
+        if (!data.events || data.events.length === 0) {
+            const row = document.createElement("tr");
+            const cell = document.createElement("td");
+            cell.colSpan = 5;
+            cell.textContent = "No MQTT events recorded yet.";
+            row.appendChild(cell);
+            tbody.appendChild(row);
+        } else {
+            data.events.forEach(event => {
+                const row = document.createElement("tr");
+
+                [
+                    event.time,
+                    event.direction,
+                    event.topic,
+                    event.status
+                ].forEach(value => {
+                    const cell = document.createElement("td");
+                    cell.textContent = safeText(value);
+                    row.appendChild(cell);
+                });
+
+                const payloadCell = document.createElement("td");
+                const details = document.createElement("details");
+                const summary = document.createElement("summary");
+                summary.textContent = "View payload";
+
+                const pre = document.createElement("pre");
+                pre.textContent = safeText(event.payload);
+
+                details.appendChild(summary);
+                details.appendChild(pre);
+                payloadCell.appendChild(details);
+                row.appendChild(payloadCell);
+
+                tbody.appendChild(row);
+            });
+        }
+
+        document.getElementById("updated").textContent =
+            "Last updated: " + safeText(data.localTime);
+
+    } catch (error) {
+        document.getElementById("updated").textContent =
+            "Monitor update failed: " + error.message;
+    }
+}
+
+async function clearLog() {
+    if (!confirm("Clear the MQTT message history?")) return;
+
+    try {
+        const response = await fetch("/api/mqtt/clear", {
+            method: "POST"
+        });
+
+        if (!response.ok) throw new Error("HTTP " + response.status);
+
+        await refreshMqtt();
+    } catch (error) {
+        document.getElementById("updated").textContent =
+            "Could not clear MQTT history: " + error.message;
+    }
+}
+
+refreshMqtt();
+setInterval(refreshMqtt, 2000);
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+
+// -----------------------------------------------------------------------------
 // Starts the web monitor and registers its HTTP routes.
 // -----------------------------------------------------------------------------
 
@@ -287,7 +542,7 @@ void WebMonitor::update()
 
 
 // -----------------------------------------------------------------------------
-// Registers the monitoring page and JSON API.
+// Registers the LoRa page, MQTT page and their JSON APIs.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::registerRoutes()
@@ -297,20 +552,54 @@ void WebMonitor::registerRoutes()
         handleRoot();
     });
 
+    server.on("/mqtt", HTTP_GET, [this]()
+    {
+        handleMqttPage();
+    });
+
     server.on("/api/status", HTTP_GET, [this]()
     {
         handleApiStatus();
+    });
+
+    server.on("/api/mqtt", HTTP_GET, [this]()
+    {
+        handleApiMqtt();
+    });
+
+    server.on("/api/mqtt/clear", HTTP_POST, [this]()
+    {
+        nextMqttEventIndex = 0;
+        mqttEventCount = 0;
+
+        server.send(
+            200,
+            "application/json",
+            "{\"success\":true}"
+        );
+
+        Serial.println("[WEB] MQTT event history cleared");
     });
 }
 
 
 // -----------------------------------------------------------------------------
-// Sends the HTML monitoring page to the browser.
+// Sends the existing LoRa monitoring page to the browser.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::handleRoot()
 {
     server.send_P(200, "text/html", MONITOR_HTML);
+}
+
+
+// -----------------------------------------------------------------------------
+// Sends the MQTT monitoring page to the browser.
+// -----------------------------------------------------------------------------
+
+void WebMonitor::handleMqttPage()
+{
+    server.send_P(200, "text/html", MQTT_MONITOR_HTML);
 }
 
 
@@ -372,19 +661,16 @@ void WebMonitor::extractPacketInformation(
 
     JsonArrayConst path = document["path"].as<JsonArrayConst>();
 
-    // Use the first route entry as the origin if no sender exists.
     if (event.from.length() == 0 && !path.isNull() && path.size() > 0)
     {
         event.from = path[0].as<String>();
     }
 
-    // For packets transmitted by this bridge, identify the bridge as sender.
     if (event.from.length() == 0 && event.direction == "TX")
     {
         event.from = BRIDGE_NAME;
     }
 
-    // Build a readable route.
     for (JsonVariantConst item : path)
     {
         if (event.route.length() > 0)
@@ -403,7 +689,7 @@ void WebMonitor::extractPacketInformation(
 
 
 // -----------------------------------------------------------------------------
-// Adds a new event to the circular event-history buffer.
+// Adds a new event to the circular radio event-history buffer.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::storeEvent(const RadioEvent& event)
@@ -422,9 +708,6 @@ void WebMonitor::storeEvent(const RadioEvent& event)
 
 // -----------------------------------------------------------------------------
 // Records a received or transmitted radio packet.
-//
-// The event timestamp is taken from the ESP32 system clock.
-// If NTP has not synchronised yet, the event is marked as having no valid time.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::addRadioEvent(
@@ -462,10 +745,85 @@ void WebMonitor::addRadioEvent(
 
 
 // -----------------------------------------------------------------------------
-// Converts one stored event into a JSON object.
+// Records an MQTT message in the separate MQTT event-history buffer.
 //
-// Event timestamps are formatted using the ESP32 local timezone.
-// TX events do not have meaningful receive RSSI/SNR measurements.
+// RX means the bridge received a message from the MQTT broker.
+// TX means the bridge attempted to publish a message to the broker.
+//
+// Payloads are copied into a bounded String to limit memory use.
+// -----------------------------------------------------------------------------
+
+void WebMonitor::addMqttEvent(
+    const char* direction,
+    const char* topic,
+    const uint8_t* payload,
+    unsigned int length,
+    bool success)
+{
+    MqttEvent event;
+
+    event.timestamp = time(nullptr);
+    event.timestampValid = (event.timestamp >= 1704067200);
+
+    event.direction = (direction != nullptr)
+        ? direction
+        : "??";
+
+    event.topic = (topic != nullptr)
+        ? topic
+        : "";
+
+    unsigned int copyLength = length;
+
+    if (copyLength > MQTT_PAYLOAD_LIMIT)
+    {
+        copyLength = MQTT_PAYLOAD_LIMIT;
+    }
+
+    if (payload != nullptr && copyLength > 0)
+    {
+        char payloadBuffer[MQTT_PAYLOAD_LIMIT + 1];
+
+        memcpy(payloadBuffer, payload, copyLength);
+        payloadBuffer[copyLength] = '\0';
+
+        event.payload = payloadBuffer;
+
+        if (length > MQTT_PAYLOAD_LIMIT)
+        {
+            event.payload += " ... [truncated]";
+        }
+    }
+    else
+    {
+        event.payload = "";
+    }
+
+    if (event.direction == "RX")
+    {
+        event.status = "Received";
+    }
+    else
+    {
+        event.status = success
+            ? "Published"
+            : "Publish failed";
+    }
+
+    mqttEvents[nextMqttEventIndex] = event;
+
+    nextMqttEventIndex =
+        (nextMqttEventIndex + 1) % MQTT_HISTORY_SIZE;
+
+    if (mqttEventCount < MQTT_HISTORY_SIZE)
+    {
+        mqttEventCount++;
+    }
+}
+
+
+// -----------------------------------------------------------------------------
+// Converts one stored LoRa event into a JSON object.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::eventToJson(
@@ -523,10 +881,51 @@ void WebMonitor::eventToJson(
 
 
 // -----------------------------------------------------------------------------
-// Creates the JSON response for the browser.
+// Converts one stored MQTT event into a JSON object.
+// -----------------------------------------------------------------------------
+
+void WebMonitor::mqttEventToJson(
+    JsonObject output,
+    const MqttEvent& event) const
+{
+    char timeBuffer[24];
+
+    if (event.timestampValid)
+    {
+        struct tm localTimeInfo;
+
+        if (localtime_r(&event.timestamp, &localTimeInfo) != nullptr)
+        {
+            strftime(
+                timeBuffer,
+                sizeof(timeBuffer),
+                "%d-%m-%Y %H:%M:%S",
+                &localTimeInfo
+            );
+
+            output["time"] = timeBuffer;
+        }
+        else
+        {
+            output["time"] = "Time unavailable";
+        }
+    }
+    else
+    {
+        output["time"] = "Time not synced";
+    }
+
+    output["direction"] = event.direction;
+    output["topic"] = event.topic;
+    output["status"] = event.status;
+    output["payload"] = event.payload;
+}
+
+
+// -----------------------------------------------------------------------------
+// Creates the JSON response for the existing LoRa monitor.
 //
 // Events are returned newest first.
-// The current local time is also returned for the page's Last updated line.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::handleApiStatus()
@@ -553,7 +952,6 @@ void WebMonitor::handleApiStatus()
     document["uptime"] = uptimeSeconds;
     document["freeHeap"] = freeHeap;
 
-    // Provide the current Amsterdam local time to the webpage.
     time_t now = time(nullptr);
 
     if (now >= 1704067200)
@@ -597,6 +995,70 @@ void WebMonitor::handleApiStatus()
         JsonObject eventObject = eventArray.add<JsonObject>();
 
         eventToJson(eventObject, events[index]);
+    }
+
+    String response;
+    serializeJson(document, response);
+
+    server.send(200, "application/json", response);
+}
+
+
+// -----------------------------------------------------------------------------
+// Creates the JSON response for the MQTT monitor.
+//
+// Events are returned newest first. MQTT connection state is included.
+// -----------------------------------------------------------------------------
+
+void WebMonitor::handleApiMqtt()
+{
+    JsonDocument document;
+
+    document["connected"] = mqttConnected;
+
+    time_t now = time(nullptr);
+
+    if (now >= 1704067200)
+    {
+        struct tm localTimeInfo;
+        char timeBuffer[24];
+
+        if (localtime_r(&now, &localTimeInfo) != nullptr)
+        {
+            strftime(
+                timeBuffer,
+                sizeof(timeBuffer),
+                "%d-%m-%Y %H:%M:%S",
+                &localTimeInfo
+            );
+
+            document["localTime"] = timeBuffer;
+        }
+        else
+        {
+            document["localTime"] = "Time unavailable";
+        }
+    }
+    else
+    {
+        document["localTime"] = "Time not synced";
+    }
+
+    JsonArray eventArray = document["events"].to<JsonArray>();
+
+    for (uint8_t i = 0; i < mqttEventCount; i++)
+    {
+        int16_t index =
+            (int16_t)nextMqttEventIndex - 1 - (int16_t)i;
+
+        while (index < 0)
+        {
+            index += MQTT_HISTORY_SIZE;
+        }
+
+        JsonObject eventObject = eventArray.add<JsonObject>();
+
+        mqttEventToJson(eventObject, mqttEvents[index]);
     }
 
     String response;

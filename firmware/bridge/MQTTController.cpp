@@ -1,3 +1,4 @@
+
 #include "MQTTController.h"
 
 MQTTController::MQTTController()
@@ -8,6 +9,11 @@ MQTTController::MQTTController()
 void MQTTController::setMessageCallback(MessageCallback callback)
 {
     messageCallback = callback;
+}
+
+void MQTTController::setTrafficCallback(TrafficCallback callback)
+{
+    trafficCallback = callback;
 }
 
 bool MQTTController::begin(
@@ -25,6 +31,7 @@ bool MQTTController::begin(
     mqttPassword = password;
 
     mqttClient.setServer(brokerAddress, brokerPort);
+
     mqttClient.setCallback(
         [this](const char* topic, uint8_t* payload, unsigned int length)
         {
@@ -40,17 +47,10 @@ void MQTTController::loop()
     mqttClient.loop();
 }
 
-/*
- * Check whether the MQTT broker connection is active.
- *
- * PubSubClient::connected() is not a const method,
- * so this function must not be declared const.
- */
 bool MQTTController::connected()
 {
     return mqttClient.connected();
 }
-
 
 bool MQTTController::connect()
 {
@@ -77,14 +77,36 @@ bool MQTTController::connect()
     return mqttClient.connect(mqttClientId);
 }
 
-bool MQTTController::publish(const char* topic, const char* payload)
+bool MQTTController::publish(
+    const char* topic,
+    const char* payload
+)
 {
-    if (!mqttClient.connected())
+    if (!topic || !payload)
     {
         return false;
     }
 
-    return mqttClient.publish(topic, payload);
+    if (!mqttClient.connected())
+    {
+        recordTraffic(
+            "TX", topic,
+            reinterpret_cast<const uint8_t*>(payload),
+            strlen(payload), false
+        );
+
+        return false;
+    }
+
+    bool success = mqttClient.publish(topic, payload);
+
+    recordTraffic(
+        "TX", topic,
+        reinterpret_cast<const uint8_t*>(payload),
+        strlen(payload), success
+    );
+
+    return success;
 }
 
 bool MQTTController::publish(
@@ -93,17 +115,27 @@ bool MQTTController::publish(
     unsigned int length
 )
 {
-    if (!mqttClient.connected())
+    if (!topic || (!payload && length > 0))
     {
         return false;
     }
 
-    return mqttClient.publish(topic, payload, length);
+    if (!mqttClient.connected())
+    {
+        recordTraffic("TX", topic, payload, length, false);
+        return false;
+    }
+
+    bool success = mqttClient.publish(topic, payload, length);
+
+    recordTraffic("TX", topic, payload, length, success);
+
+    return success;
 }
 
 bool MQTTController::subscribe(const char* topic)
 {
-    if (!mqttClient.connected())
+    if (!mqttClient.connected() || !topic)
     {
         return false;
     }
@@ -117,8 +149,32 @@ void MQTTController::handleMessage(
     unsigned int length
 )
 {
+    // Record the message actually received from the MQTT broker.
+    recordTraffic("RX", topic, payload, length, true);
+
+    // Preserve the existing Home Assistant message callback.
     if (messageCallback)
     {
         messageCallback(topic, payload, length);
+    }
+}
+
+void MQTTController::recordTraffic(
+    const char* direction,
+    const char* topic,
+    const uint8_t* payload,
+    unsigned int length,
+    bool success
+)
+{
+    if (trafficCallback)
+    {
+        trafficCallback(
+            direction,
+            topic,
+            payload,
+            length,
+            success
+        );
     }
 }
