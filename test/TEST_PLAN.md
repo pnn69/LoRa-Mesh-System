@@ -13,12 +13,16 @@ has been confirmed by a build result or hardware test.
 
 ## 2. Test hardware
 
-- ESP32 TTGO T-Beam V1.0 bridge
-- SeeedStudio Wio-E5 Mini node A — floor1
-- SeeedStudio Wio-E5 Mini node B — floor3
-- SeeedStudio Wio-E5 Mini node C — planned upgraded node
-- Existing floor5 node — upgrade to new firmware pending
+- ESP32 TTGO T-Beam V1.0 bridge — br1
+- Seeed Studio Wio-E5 Mini node A — floor1
+- Seeed Studio Wio-E5 Mini node B — floor3
+- Seeed Studio Wio-E5 Mini node C — floor5
 - Optional Wio-E5 mailbox — future development
+
+All regular mesh nodes use the same hardware configuration.
+All regular mesh nodes have repeater mode enabled.
+Mailbox modules will use separate firmware and will not act as
+regular mesh repeaters.
 
 ## 3. Protocol tests
 
@@ -83,6 +87,9 @@ has been confirmed by a build result or hardware test.
 - [x] Initialise the floor1 mesh router successfully.
 - [x] Confirm the configured node name is reported.
 - [x] Confirm repeater mode is enabled on floor1.
+- [x] Initialise the floor5 mesh router successfully.
+- [x] Confirm the configured node name is reported on floor5.
+- [x] Confirm repeater mode is enabled on floor5.
 - [ ] Initialise a router with a valid node name in a separate test.
 - [ ] Reject processing before initialisation.
 - [ ] Confirm the configured node name is returned.
@@ -92,6 +99,8 @@ has been confirmed by a build result or hardware test.
 ### 5.2 Local delivery
 
 - [x] Deliver a legacy command addressed to floor1.
+- [x] Confirm the local command handler receives the command.
+- [x] Deliver a legacy command addressed to floor5.
 - [x] Confirm the local command handler receives the command.
 - [ ] Deliver an event addressed to the local node.
 - [ ] Deliver a heartbeat addressed to the local node.
@@ -103,9 +112,12 @@ has been confirmed by a build result or hardware test.
 
 - [x] Build the forwarding queue successfully.
 - [x] Initialise the forwarding queue on floor1.
+- [x] Initialise the forwarding queue on floor5.
 - [x] Forward a command through floor3 to floor1.
 - [x] Confirm multi-hop command delivery.
-- [x] Confirm a multi-hop ACK returns through floor3 to the bridge.
+- [x] Confirm multi-hop ACK returns through floor3 to the bridge.
+- [x] Confirm floor5 forwards commands addressed to floor1.
+- [x] Confirm floor5 successfully transmits queued messages.
 - [ ] Apply the configured random forwarding delay in a separate test.
 - [ ] Confirm the local node is added to the route path.
 - [ ] Confirm the hop count increases by one.
@@ -114,9 +126,6 @@ has been confirmed by a build result or hardware test.
 - [ ] Confirm a message at the hop limit is not forwarded.
 - [ ] Confirm a routing loop is rejected.
 - [ ] Verify forwarding between three upgraded nodes.
-
-Note: The existing floor5 node still needs the new firmware.
-Its forwarding behaviour must be tested using the new ForwardQueue.
 
 ### 5.4 Broadcast messages
 
@@ -132,6 +141,10 @@ Its forwarding behaviour must be tested using the new ForwardQueue.
 - [x] Detect a duplicate COMMAND message.
 - [x] Prevent a duplicate command from executing twice.
 - [x] Retransmit a saved ACK for a duplicate command.
+- [x] Confirm floor5 detects a duplicate command received through
+      another repeater.
+- [x] Confirm floor5 does not execute the duplicate command again.
+- [x] Confirm floor5 retransmits the saved ACK.
 - [ ] Allow a failed forwarding attempt to be retried.
 - [ ] Suppress forwarding after a successful transmission.
 - [ ] Confirm duplicate handling does not prevent local ACK
@@ -164,9 +177,12 @@ These tests connect the mesh router to the physical radio driver.
 
 - [x] Initialise the Wio-E5 radio successfully.
 - [x] Receive a LoRa packet at floor1.
+- [x] Receive a LoRa packet at floor5.
 - [x] Receive a command directly from the bridge.
-- [x] Receive a legacy packet forwarded by the old floor5 node.
+- [x] Receive a legacy packet forwarded by the old floor5 firmware
+      during the transition.
 - [x] Transmit an ACK from floor1.
+- [x] Transmit an ACK from floor5.
 - [x] Confirm the bridge receives the ACK.
 - [x] Send a message through one node running the new firmware.
 - [x] Send a message through two nodes running the new firmware.
@@ -210,9 +226,12 @@ These tests connect the mesh router to the physical radio driver.
 - [x] Confirm the floor1 physical relay operates.
 - [x] Confirm the floor1 pulse command works through the mesh.
 - [x] Confirm the floor1 relay physically activates for a 250 ms pulse.
+- [x] Confirm the floor5 physical relay operates.
+- [x] Confirm the floor5 pulse command works.
+- [x] Confirm the floor5 relay accepts a 250 ms pulse command.
 - [ ] Test the floor1 relay safety timeout.
+- [ ] Test the floor5 relay safety timeout.
 - [ ] Verify floor3 relay wiring and operation, if configured.
-- [ ] Verify floor5 relay wiring and operation after firmware upgrade.
 
 ## 8. LED controller tests
 
@@ -282,6 +301,14 @@ These tests connect the mesh router to the physical radio driver.
 - [x] Confirm the bridge receives the floor3 heartbeat.
 - [x] Confirm the bridge publishes the heartbeat to
       `lorabridge/rx/floor3`.
+- [x] Confirm floor1 transmits a heartbeat after startup.
+- [x] Confirm the bridge receives the floor1 heartbeat.
+- [x] Confirm the bridge publishes the heartbeat to
+      `lorabridge/rx/floor1`.
+- [x] Confirm floor5 transmits a heartbeat after startup.
+- [x] Confirm the bridge receives the floor5 heartbeat.
+- [x] Confirm the bridge publishes the heartbeat to
+      `lorabridge/rx/floor5`.
 
 Observed floor3 heartbeat:
 
@@ -353,7 +380,11 @@ starts the 13-hour timeout timer.
 - [x] Configure `timer.floor_5_lora_timeout`.
 - [x] Configure `binary_sensor.floor_5_lora_online`.
 - [x] Configure the Floor5 MQTT monitoring automation.
-- [ ] Confirm periodic Floor5 heartbeat reception using the new firmware.
+- [x] Monitor `lorabridge/rx/floor5`.
+- [x] Confirm Floor5 heartbeat reception through MQTT.
+- [x] Confirm the Floor5 monitoring automation.
+- [x] Confirm the Floor5 online sensor reports online.
+- [ ] Confirm periodic Floor5 heartbeat reception.
 - [ ] Confirm offline detection after timeout.
 
 ### 10.5 Mailbox Home Assistant monitoring
@@ -436,6 +467,7 @@ Normal firmware uploads to these nodes use USB and PlatformIO.
 
 - [x] Confirm Floor1 firmware can be built for USB upload.
 - [x] Confirm Floor1 firmware upload and operation.
+- [x] Confirm Floor5 firmware upload and operation.
 - [ ] Document the Wio-E5 USB firmware upload procedure.
 - [ ] Document USB recovery procedure.
 - [ ] Verify recovery using USB after an unsuccessful update.
@@ -463,12 +495,10 @@ The following tasks should be completed in this order:
 2. Verify Floor3 timer restart after a subsequent heartbeat.
 3. Verify automatic offline detection after timeout.
 4. Verify periodic heartbeat transmission after 12 hours.
-5. Upgrade floor5 to the new firmware after checking its hardware
-   configuration.
-6. Test forwarding between three upgraded nodes.
+5. Verify forwarding between all three upgraded nodes.
+6. Complete remaining protocol, cache and router tests.
 7. Complete mailbox firmware and integration tests.
-8. Complete the remaining protocol, cache and router tests.
-9. Perform final builds and release checks.
+8. Perform final builds and release checks.
 
 ## 17. Test record
 
@@ -491,6 +521,17 @@ The following tasks should be completed in this order:
 | 2026-12-31 | Home Assistant | Floor3 monitoring automation | PASSED |
 | 2026-12-31 | Home Assistant | Floor3 13-hour timer activation | PASSED |
 | 2026-12-31 | Home Assistant | Floor3 online binary sensor | PASSED |
+| 2026-12-31 | Floor5 | Updated firmware startup | PASSED |
+| 2026-12-31 | Floor5 | LoRa radio initialisation | PASSED |
+| 2026-12-31 | Floor5 | Relay 1 pulse command | PASSED |
+| 2026-12-31 | Floor5 | ACK transmission | PASSED |
+| 2026-12-31 | Floor5 | Repeater forwarding to floor1 | PASSED |
+| 2026-12-31 | Floor5 | Duplicate command protection | PASSED |
+| 2026-12-31 | Floor5 | Saved ACK retransmission | PASSED |
+| 2026-12-31 | Floor5 | Initial heartbeat transmission | PASSED |
+| 2026-12-31 | Bridge | Floor5 heartbeat MQTT publication | PASSED |
+| 2026-12-31 | Home Assistant | Floor5 heartbeat monitoring | PASSED |
+| 2026-12-31 | Home Assistant | Floor5 online sensor | PASSED |
 
 ---
 

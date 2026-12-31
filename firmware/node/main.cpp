@@ -633,7 +633,10 @@ bool decodeLegacyPacket(
 /*
  * Recognise heartbeat packets from older firmware.
  *
- * Heartbeats are informational packets, not commands.
+ * New mesh heartbeat packets contain a protocol version
+ * ("v") and must be handled by the normal mesh decoder.
+ *
+ * Legacy heartbeats are informational packets, not commands.
  */
 bool handleLegacyHeartbeat(const String& packet)
 {
@@ -643,6 +646,15 @@ bool handleLegacyHeartbeat(const String& packet)
         deserializeJson(document, packet);
 
     if (error)
+    {
+        return false;
+    }
+
+    /*
+     * Do not intercept new mesh protocol packets.
+     * They must continue to decodeIncomingPacket().
+     */
+    if (!document["v"].isNull())
     {
         return false;
     }
@@ -671,6 +683,7 @@ bool handleLegacyHeartbeat(const String& packet)
 
     return true;
 }
+
 
 
 // ============================================================
@@ -1350,6 +1363,31 @@ void processReceivedPacket(
     }
 
     
+
+    // Handle a new mesh heartbeat delivered to this node.
+    if (
+        result.message.type == MeshMessageType::HEARTBEAT &&
+        result.action == MeshRouteAction::DELIVER_LOCAL
+    )
+    {
+        if (NODE_DEBUG_ENABLED)
+        {
+            Serial.println("[HEARTBEAT] Mesh heartbeat received");
+
+            Serial.print("[HEARTBEAT] Node: ");
+            Serial.println(result.message.origin);
+
+            Serial.print("[HEARTBEAT] Status: ");
+            Serial.println(result.message.status);
+
+            Serial.print("[HEARTBEAT] Uptime: ");
+            Serial.print(result.message.count);
+            Serial.println(" seconds");
+        }
+
+        printSeparator();
+        return;
+    }
 
 
     // Handle an ACK that has reached its destination.
