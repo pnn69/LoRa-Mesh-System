@@ -18,17 +18,9 @@
 // ============================================================
 // 1. NODE IDENTITY
 // ============================================================
-
-static constexpr char NODE_NAME[] = "floor3";
-
-
-// ============================================================
-// 2. NODE FEATURES
-// ============================================================
-
-// Enable repeater functionality independently of relay hardware.
+static constexpr char NODE_NAME[] = "floor1";
 static constexpr bool NODE_ENABLE_REPEATER = true;
-
+static constexpr bool NODE_HAS_RELAY = true;
 
 // ============================================================
 // 3. RELAY CONFIGURATION
@@ -41,16 +33,6 @@ static constexpr bool NODE_ENABLE_REPEATER = true;
  */
 static constexpr uint32_t NODE_RELAY_MAX_PULSE_MS =
     60UL * 1000UL;
-
-
-/*
- * Does this physical node have relay hardware?
- *
- * Set to false for a repeater-only node.
- *
- * Repeater functionality is independent of this setting.
- */
-static constexpr bool NODE_HAS_RELAY = false;
 
 
 /*

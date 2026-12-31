@@ -209,6 +209,7 @@ These tests connect the mesh router to the physical radio driver.
 
 - [x] Confirm the floor1 physical relay operates.
 - [x] Confirm the floor1 pulse command works through the mesh.
+- [x] Confirm the floor1 relay physically activates for a 250 ms pulse.
 - [ ] Test the floor1 relay safety timeout.
 - [ ] Verify floor3 relay wiring and operation, if configured.
 - [ ] Verify floor5 relay wiring and operation after firmware upgrade.
@@ -344,7 +345,7 @@ starts the 13-hour timeout timer.
 - [x] Monitor `lorabridge/ack/floor1`.
 - [x] Confirm Floor1 ACK reception in Home Assistant.
 - [x] Confirm the Floor1 connection indicator reports online.
-- [ ] Confirm periodic Floor1 heartbeat reception.
+- [ ] Confirm periodic Floor1 heartbeat reception using the updated firmware.
 - [ ] Confirm offline detection after timeout.
 
 ### 10.4 Floor5 Home Assistant monitoring
@@ -352,7 +353,6 @@ starts the 13-hour timeout timer.
 - [x] Configure `timer.floor_5_lora_timeout`.
 - [x] Configure `binary_sensor.floor_5_lora_online`.
 - [x] Configure the Floor5 MQTT monitoring automation.
-- [x] Monitor `lorabridge/rx/floor5`.
 - [ ] Confirm periodic Floor5 heartbeat reception using the new firmware.
 - [ ] Confirm offline detection after timeout.
 
@@ -406,27 +406,39 @@ Expected Domoticz payload:
 - [ ] Record RAM and flash usage for all final firmware builds.
 - [ ] Confirm no secrets are included in the repository.
 
-Latest verified Wio-E5 node build:
+Latest verified Floor1 Wio-E5 node build:
 
 - Environment: `wioe5_node`
 - Result: SUCCESS
+- RAM: 6,728 bytes / 65,536 bytes (10.3%)
+- Flash: 84,920 bytes / 262,144 bytes (32.4%)
+- Build time: 5.70 seconds
+
+Previous verified Wio-E5 node build:
+
 - RAM: 6,728 bytes / 65,536 bytes (10.3%)
 - Flash: 83,652 bytes / 262,144 bytes (31.9%)
 - Build time: 6.31 seconds
 
 ## 14. OTA and recovery tests
 
+### 14.1 ESP32 bridge
+
 - [x] Configure OTA support for the ESP32 bridge.
 - [x] Confirm bridge OTA hostname configuration.
 - [ ] Perform a bridge OTA firmware update.
-- [ ] Confirm a Wio-E5 node OTA update, if supported by the
-      selected update method.
-- [ ] Confirm firmware continues operating after OTA update.
+- [ ] Confirm bridge continues operating after OTA update.
+
+### 14.2 Wio-E5 nodes
+
+The current Wio-E5 node firmware does not implement OTA updates.
+Normal firmware uploads to these nodes use USB and PlatformIO.
+
+- [x] Confirm Floor1 firmware can be built for USB upload.
+- [x] Confirm Floor1 firmware upload and operation.
+- [ ] Document the Wio-E5 USB firmware upload procedure.
 - [ ] Document USB recovery procedure.
 - [ ] Verify recovery using USB after an unsuccessful update.
-
-Note: USB is intended as a recovery method. Normal firmware
-maintenance should use OTA wherever supported.
 
 ## 15. Documentation and release tests
 
@@ -447,17 +459,16 @@ maintenance should use OTA wherever supported.
 
 The following tasks should be completed in this order:
 
-1. Confirm the Floor3 online binary sensor reports `on`.
+1. Verify Floor1 periodic heartbeat reception in Home Assistant.
 2. Verify Floor3 timer restart after a subsequent heartbeat.
 3. Verify automatic offline detection after timeout.
 4. Verify periodic heartbeat transmission after 12 hours.
-5. Verify Floor1 periodic heartbeat operation.
-6. Upgrade floor5 to the new firmware after checking its hardware
+5. Upgrade floor5 to the new firmware after checking its hardware
    configuration.
-7. Test forwarding between three upgraded nodes.
-8. Complete mailbox firmware and integration tests.
-9. Complete the remaining protocol, cache and router tests.
-10. Perform final builds and release checks.
+6. Test forwarding between three upgraded nodes.
+7. Complete mailbox firmware and integration tests.
+8. Complete the remaining protocol, cache and router tests.
+9. Perform final builds and release checks.
 
 ## 17. Test record
 
@@ -466,6 +477,11 @@ The following tasks should be completed in this order:
 | 2026-12-31 | Floor1 | Multi-hop command delivery | PASSED |
 | 2026-12-31 | Floor1 | Multi-hop ACK routing | PASSED |
 | 2026-12-31 | Home Assistant | Floor1 ACK and online indication | PASSED |
+| 2026-12-31 | Floor1 | Updated firmware build | PASSED |
+| 2026-12-31 | Floor1 | Updated firmware upload | PASSED |
+| 2026-12-31 | Floor1 | Legacy JSON command reception | PASSED |
+| 2026-12-31 | Floor1 | Physical relay 1 pulse, 250 ms | PASSED |
+| 2026-12-31 | Floor1 | ACK transmission after relay command | PASSED |
 | 2026-12-31 | Bridge | MQTT web monitor | PASSED |
 | 2026-12-31 | Bridge | Bridge identity announcement | PASSED |
 | 2026-12-31 | Floor3 | Node firmware build | PASSED |
@@ -474,6 +490,7 @@ The following tasks should be completed in this order:
 | 2026-12-31 | Home Assistant | Floor3 MQTT reception | PASSED |
 | 2026-12-31 | Home Assistant | Floor3 monitoring automation | PASSED |
 | 2026-12-31 | Home Assistant | Floor3 13-hour timer activation | PASSED |
+| 2026-12-31 | Home Assistant | Floor3 online binary sensor | PASSED |
 
 ---
 
