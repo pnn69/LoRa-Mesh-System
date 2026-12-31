@@ -4,27 +4,18 @@
  *
  * WIO-E5 MESH NODE APPLICATION
  *
- * Integration stage 3: Legacy heartbeat recognition.
- *
- * Current functionality:
- *   - Initialise the radio.
- *   - Initialise the mesh router.
- *   - Initialise configured relay channels.
- *   - Receive LoRa packets.
- *   - Decode new mesh protocol packets.
- *   - Decode legacy JSON commands.
- *   - Recognise legacy heartbeat packets.
- *   - Convert legacy commands into MeshMessage objects.
- *   - Pass valid messages to the mesh router.
- *   - Display routing decisions on Serial.
- *
- * Not implemented yet:
+ * Integration stage 4:
+ *   - Radio initialisation.
+ *   - Mesh routing.
  *   - Relay command execution.
- *   - Actual packet forwarding and retries.
- *   - Acknowledgement generation.
+ *   - Duplicate command protection.
+ *   - ACK generation and reverse-route transmission.
+ *   - Saved ACK retransmission.
+ *   - Legacy JSON command compatibility.
+ *   - Legacy heartbeat recognition.
  *
- * All functions are documented to make the firmware easier
- * to understand and maintain.
+ * Repeater forwarding and retry scheduling will be
+ * implemented in the next integration stage.
  */
 
 // ============================================================
@@ -52,13 +43,12 @@ RelayController relayController;
 
 
 // ============================================================
-// 3. LEGACY COMPATIBILITY CONFIGURATION
+// 3. LEGACY COMPATIBILITY
 // ============================================================
 
 /*
  * Older bridge packets do not contain a sender identity.
- * We assign them this identity when converting them into
- * the new mesh message structure.
+ * We assign this identity when converting legacy packets.
  */
 static constexpr char LEGACY_BRIDGE_NAME[] = "bridge";
 
@@ -68,7 +58,7 @@ static constexpr char LEGACY_BRIDGE_NAME[] = "bridge";
 // ============================================================
 
 /*
- * Create the radio configuration from the central Config.h.
+ * Create the radio configuration from Config.h.
  */
 RadioConfig createRadioConfig()
 {
@@ -148,8 +138,6 @@ void printRouteAction(MeshRouteAction action)
 
 /*
  * Initialise the Wio-E5 LoRa radio.
- *
- * Returns true if RadioLib successfully initialises the radio.
  */
 bool initialiseRadio()
 {
@@ -190,10 +178,7 @@ bool initialiseRadio()
 // ============================================================
 
 /*
- * Initialise the relay controller.
- *
- * If this node has no relay hardware, the relay controller
- * receives zero channels and must not initialise relay pins.
+ * Initialise the configured relay channels.
  */
 void initialiseRelays()
 {
@@ -223,7 +208,7 @@ void initialiseRelays()
 
 /*
  * Initialise the mesh router with this node's identity
- * and repeater setting.
+ * and repeater configuration.
  */
 void initialiseMesh()
 {
@@ -250,7 +235,7 @@ void initialiseMesh()
 // ============================================================
 
 /*
- * Convert an old-format JSON command into a MeshMessage.
+ * Convert an older JSON command into a MeshMessage.
  *
  * Example:
  *
@@ -262,10 +247,10 @@ void initialiseMesh()
  *   "duration": 0.25
  * }
  *
- * The old format does not contain the new mesh routing
- * information, so missing fields are supplied here.
+ * Legacy duration is expressed in seconds.
  *
- * Duration remains in seconds in message.data.
+ * If a legacy packet already contains a route, preserve it.
+ * Otherwise, start its route with the legacy bridge identity.
  */
 bool decodeLegacyPacket(
     const String& packet,
@@ -274,10 +259,8 @@ bool decodeLegacyPacket(
 {
     JsonDocument document;
 
-    DeserializationError error = deserializeJson(
-        document,
-        packet
-    );
+    DeserializationError error =
+        deserializeJson(document, packet);
 
     if (error)
     {
@@ -292,6 +275,7 @@ bool decodeLegacyPacket(
 
     JsonVariantConst idValue = document["id"];
     JsonVariantConst relayValue = document["relay"];
+    JsonVariantConst durationValue = document["duration"];
 
     if (
         document["to"].isNull() ||
@@ -306,7 +290,7 @@ bool decodeLegacyPacket(
     String destination = document["to"].as<String>();
     String command = document["cmd"].as<String>();
 
-    if (destination.length() == 0 || command.length() == 0)
+    if (destination.isEmpty() || command.isEmpty())
     {
         return false;
     }
@@ -334,7 +318,7 @@ bool decodeLegacyPacket(
         return false;
     }
 
-    JsonVariantConst durationValue = document["duration"];
+    float durationSeconds = 0.0f;
 
     if (command == "pulse")
     {
@@ -347,9 +331,12 @@ bool decodeLegacyPacket(
             return false;
         }
 
-        float durationSeconds = durationValue.as<float>();
+        durationSeconds = durationValue.as<float>();
 
-        if (durationSeconds <= 0.0f)
+        if (
+            !isfinite(durationSeconds) ||
+            durationSeconds < 0.1f
+        )
         {
             return false;
         }
@@ -366,7 +353,7 @@ bool decodeLegacyPacket(
         serializeJson(idValue, message.id);
     }
 
-    if (message.id.length() == 0)
+    if (message.id.isEmpty())
     {
         return false;
     }
@@ -380,15 +367,45 @@ bool decodeLegacyPacket(
     message.to = destination;
     message.cmd = command;
 
-    message.hops = 0;
-    message.pathLength = 0;
+    message.hops = document["hops"] | 0;
+
+    /*
+     * Preserve an existing legacy route if supplied.
+     */
+    JsonArrayConst path = document["path"].as<JsonArrayConst>();
+
+    for (JsonVariantConst item : path)
+    {
+        if (message.pathLength >= MESH_MAX_PATH_LENGTH)
+        {
+            return false;
+        }
+
+        if (!item.is<const char*>())
+        {
+            return false;
+        }
+
+        message.path[message.pathLength++] =
+            item.as<String>();
+    }
+
+    /*
+     * A direct legacy command starts at the legacy bridge.
+     */
+    if (message.pathLength == 0)
+    {
+        if (!meshAddPathNode(message, message.origin))
+        {
+            return false;
+        }
+    }
 
     message.data["relay"] = relayNumber;
 
-    if (!durationValue.isNull())
+    if (command == "pulse")
     {
-        message.data["duration"] =
-            durationValue.as<float>();
+        message.data["duration"] = durationSeconds;
     }
 
     if (!meshValidateMessage(message))
@@ -403,6 +420,9 @@ bool decodeLegacyPacket(
         Serial.print("[LEGACY] ID: ");
         Serial.println(message.id);
 
+        Serial.print("[LEGACY] Origin: ");
+        Serial.println(message.origin);
+
         Serial.print("[LEGACY] Destination: ");
         Serial.println(message.to);
 
@@ -412,10 +432,10 @@ bool decodeLegacyPacket(
         Serial.print("[LEGACY] Relay: ");
         Serial.println(relayNumber);
 
-        if (!durationValue.isNull())
+        if (command == "pulse")
         {
             Serial.print("[LEGACY] Duration (seconds): ");
-            Serial.println(durationValue.as<float>());
+            Serial.println(durationSeconds);
         }
     }
 
@@ -428,29 +448,16 @@ bool decodeLegacyPacket(
 // ============================================================
 
 /*
- * Recognise heartbeat packets from the older firmware.
+ * Recognise heartbeat packets from older firmware.
  *
- * Example:
- *
- * {
- *   "type": "heartbeat",
- *   "node": "floor5",
- *   "status": "online"
- * }
- *
- * Heartbeats are informational packets. They are not commands
- * and must never be passed to relay command processing.
- *
- * Returns true if a valid legacy heartbeat was recognised.
+ * Heartbeats are informational packets, not commands.
  */
 bool handleLegacyHeartbeat(const String& packet)
 {
     JsonDocument document;
 
-    DeserializationError error = deserializeJson(
-        document,
-        packet
-    );
+    DeserializationError error =
+        deserializeJson(document, packet);
 
     if (error)
     {
@@ -458,7 +465,6 @@ bool handleLegacyHeartbeat(const String& packet)
     }
 
     String packetType = document["type"] | "";
-
     packetType.toLowerCase();
 
     if (packetType != "heartbeat")
@@ -489,10 +495,8 @@ bool handleLegacyHeartbeat(const String& packet)
 // ============================================================
 
 /*
- * Decode an incoming radio packet.
- *
- * The new mesh protocol is tried first.
- * Legacy JSON commands are tried second.
+ * Try the new mesh format first.
+ * If that fails, try the older JSON command format.
  */
 bool decodeIncomingPacket(
     const String& packet,
@@ -529,17 +533,355 @@ bool decodeIncomingPacket(
 
 
 // ============================================================
-// 12. RECEIVED PACKET PROCESSING
+// 12. ACK TRANSMISSION
 // ============================================================
 
 /*
- * Process a decoded radio packet.
+ * Construct and transmit an ACK for a locally processed
+ * command.
  *
- * Legacy heartbeats are handled separately.
- * Valid mesh commands are passed to the mesh router.
+ * The ACK uses the original command's route in reverse.
+ * Its destination is therefore learned from the command
+ * route, not hardcoded to "br1" or "bridge".
  *
- * Actual forwarding and relay execution are not implemented
- * in this integration stage.
+ * An ACK is saved in the command's cache entry before
+ * transmission, so it can be resent if necessary.
+ */
+bool createAndSendAck(
+    const MeshMessage& command,
+    const String& status
+)
+{
+    if (command.pathLength < 2)
+    {
+        Serial.println("[ACK] Cannot ACK: route is too short");
+        return false;
+    }
+
+    MeshMessage ack;
+
+    ack.version = MESH_PROTOCOL_VERSION;
+    ack.type = MeshMessageType::ACK;
+
+    ack.id = command.id;
+    ack.origin = command.origin;
+
+    ack.from = NODE_NAME;
+
+    /*
+     * The previous hop is the next destination for this ACK.
+     */
+    ack.ackPos = command.pathLength - 2;
+    ack.to = command.path[ack.ackPos];
+
+    ack.status = status;
+
+    ack.hops = command.hops;
+    ack.pathLength = command.pathLength;
+
+    for (uint8_t i = 0; i < command.pathLength; i++)
+    {
+        ack.path[i] = command.path[i];
+    }
+
+    if (!meshValidateMessage(ack))
+    {
+        Serial.println("[ACK] ACK validation failed");
+        return false;
+    }
+
+    String ackPacket;
+
+    if (!meshEncodeMessage(ack, ackPacket))
+    {
+        Serial.println("[ACK] ACK encoding failed");
+        return false;
+    }
+
+    /*
+     * Save the ACK against the original COMMAND cache entry.
+     */
+    MessageCacheEntry* commandEntry =
+        meshRouter.getMessageCache().find(
+            command.id,
+            command.origin,
+            MeshMessageType::COMMAND
+        );
+
+    if (commandEntry != nullptr)
+    {
+        meshRouter.getMessageCache().saveAck(
+            commandEntry,
+            ackPacket
+        );
+    }
+
+    if (NODE_DEBUG_ENABLED)
+    {
+        Serial.print("[ACK] Sending ");
+        Serial.print(status);
+        Serial.print(" ACK to ");
+        Serial.println(ack.to);
+    }
+
+    bool success = radio.transmit(ackPacket);
+
+    if (success)
+    {
+        Serial.println("[ACK] Transmission successful");
+    }
+    else
+    {
+        Serial.println("[ACK] Transmission failed");
+    }
+
+    return success;
+}
+
+
+/*
+ * Resend the previously saved ACK for a duplicate command.
+ *
+ * The saved packet preserves the original route and ACK
+ * destination.
+ */
+bool resendSavedAck(
+    MessageCacheEntry* commandEntry
+)
+{
+    if (commandEntry == nullptr)
+    {
+        return false;
+    }
+
+    String savedPacket;
+
+    if (!meshRouter.getMessageCache().getSavedAck(
+        commandEntry,
+        savedPacket
+    ))
+    {
+        Serial.println("[ACK] No saved ACK available");
+        return false;
+    }
+
+    if (NODE_DEBUG_ENABLED)
+    {
+        Serial.println("[ACK] Resending saved acknowledgement");
+    }
+
+    bool success = radio.transmit(savedPacket);
+
+    if (success)
+    {
+        Serial.println("[ACK] Saved ACK transmitted");
+    }
+    else
+    {
+        Serial.println("[ACK] Saved ACK transmission failed");
+    }
+
+    return success;
+}
+
+
+// ============================================================
+// 13. RELAY COMMAND EXECUTION
+// ============================================================
+
+/*
+ * Execute a validated command on the requested logical
+ * relay channel.
+ *
+ * Supported commands:
+ *   pulse - activate for a duration in seconds.
+ *   on    - activate, with the controller's safety timeout.
+ *   off   - deactivate immediately.
+ *
+ * Returns true when the relay controller accepts the action.
+ */
+bool executeRelayCommand(const MeshMessage& message)
+{
+    if (!NODE_HAS_RELAY || NODE_RELAY_COUNT == 0)
+    {
+        Serial.println("[RELAY] Command rejected: no relay configured");
+        return false;
+    }
+
+    JsonVariantConst relayValue = message.data["relay"];
+
+    if (!relayValue.is<int>())
+    {
+        Serial.println("[RELAY] Command rejected: invalid relay number");
+        return false;
+    }
+
+    int relayNumber = relayValue.as<int>();
+
+    if (relayNumber < 1 || relayNumber > 255)
+    {
+        Serial.println("[RELAY] Command rejected: relay number out of range");
+        return false;
+    }
+
+    if (!relayController.hasRelay(relayNumber))
+    {
+        Serial.println("[RELAY] Command rejected: relay not available");
+        return false;
+    }
+
+    String command = message.cmd;
+    command.toLowerCase();
+
+    bool accepted = false;
+
+    if (command == "pulse")
+    {
+        JsonVariantConst durationValue =
+            message.data["duration"];
+
+        if (
+            !durationValue.is<double>() &&
+            !durationValue.is<float>() &&
+            !durationValue.is<int>()
+        )
+        {
+            Serial.println("[RELAY] Invalid pulse duration");
+            return false;
+        }
+
+        float durationSeconds = durationValue.as<float>();
+
+        if (
+            !isfinite(durationSeconds) ||
+            durationSeconds < 0.1f
+        )
+        {
+            Serial.println("[RELAY] Pulse duration must be at least 0.1 seconds");
+            return false;
+        }
+
+        /*
+         * Convert seconds to milliseconds.
+         * Clamp the value to the configured safety limit.
+         */
+        double durationMs =
+            static_cast<double>(durationSeconds) * 1000.0;
+
+        uint32_t maximumMs =
+            relayController.getMaximumActivationMs();
+
+        if (durationMs > maximumMs)
+        {
+            durationMs = maximumMs;
+        }
+
+        accepted = relayController.pulse(
+            relayNumber,
+            static_cast<uint32_t>(durationMs)
+        );
+    }
+    else if (command == "on")
+    {
+        accepted = relayController.setOn(relayNumber);
+    }
+    else if (command == "off")
+    {
+        accepted = relayController.setOff(relayNumber);
+    }
+    else
+    {
+        Serial.println("[RELAY] Unsupported command");
+        return false;
+    }
+
+    if (accepted)
+    {
+        Serial.print("[RELAY] Command accepted: ");
+        Serial.print(command);
+        Serial.print(" relay ");
+        Serial.println(relayNumber);
+    }
+    else
+    {
+        Serial.println("[RELAY] Relay controller rejected command");
+    }
+
+    return accepted;
+}
+
+
+// ============================================================
+// 14. LOCAL COMMAND PROCESSING
+// ============================================================
+
+/*
+ * Process a command addressed to this node.
+ *
+ * The cache is checked before operating the relay.
+ * An already-executed command is never executed again.
+ * Instead, its saved ACK is retransmitted.
+ */
+void processLocalCommand(
+    const MeshMessage& command
+)
+{
+    MessageCacheEntry* entry =
+        meshRouter.getMessageCache().find(
+            command.id,
+            command.origin,
+            MeshMessageType::COMMAND
+        );
+
+    if (entry == nullptr)
+    {
+        Serial.println("[COMMAND] Cache entry missing");
+        return;
+    }
+
+    /*
+     * Duplicate command: do not operate the relay again.
+     */
+    if (entry->executed)
+    {
+        Serial.println("[COMMAND] Duplicate already executed");
+
+        resendSavedAck(entry);
+        return;
+    }
+
+    /*
+     * Execute the relay action.
+     */
+    bool accepted = executeRelayCommand(command);
+
+    /*
+     * Mark the command as executed before transmitting
+     * the ACK. This prevents a repeated radio packet from
+     * operating the relay twice if ACK transmission fails.
+     */
+    meshRouter.markExecuted(command);
+
+    /*
+     * Send either an accepted or rejected acknowledgement.
+     */
+    createAndSendAck(
+        command,
+        accepted ? "accepted" : "rejected"
+    );
+}
+
+
+// ============================================================
+// 15. RECEIVED PACKET PROCESSING
+// ============================================================
+
+/*
+ * Process an incoming radio packet.
+ *
+ * Heartbeats are handled separately.
+ * Commands are routed and locally executed when appropriate.
+ * ACK packets are not treated as relay commands.
  */
 void processReceivedPacket(
     const String& packet,
@@ -566,28 +908,18 @@ void processReceivedPacket(
         Serial.println(snr);
     }
 
-    // Recognise legacy heartbeat packets before command decoding.
     if (handleLegacyHeartbeat(packet))
     {
-        if (NODE_DEBUG_ENABLED)
-        {
-            printSeparator();
-        }
-
+        printSeparator();
         return;
     }
 
-    // Decode either the new or legacy packet format.
     MeshMessage message;
 
     if (!decodeIncomingPacket(packet, message))
     {
-        if (NODE_DEBUG_ENABLED)
-        {
-            Serial.println("[MESH] Packet could not be decoded");
-            printSeparator();
-        }
-
+        Serial.println("[MESH] Packet could not be decoded");
+        printSeparator();
         return;
     }
 
@@ -617,20 +949,56 @@ void processReceivedPacket(
         Serial.println(result.duplicate ? "YES" : "NO");
 
         printRouteAction(result.action);
-
-        printSeparator();
     }
+
+    /*
+     * ACK messages are not relay commands.
+     *
+     * Reverse ACK forwarding will be integrated with
+     * repeater forwarding in the next stage.
+     */
+    if (message.type == MeshMessageType::ACK)
+    {
+        Serial.println("[ACK] ACK received; forwarding not yet integrated");
+        printSeparator();
+        return;
+    }
+
+    /*
+     * Only process commands that the router delivered
+     * to this node.
+     */
+    if (
+        message.type == MeshMessageType::COMMAND &&
+        result.action == MeshRouteAction::DELIVER_LOCAL
+    )
+    {
+        processLocalCommand(result.message);
+    }
+
+    /*
+     * FORWARD and DELIVER_AND_FORWARD are intentionally
+     * not transmitted in this stage. Repeater forwarding
+     * and retry scheduling will be added next.
+     */
+    if (
+        result.action == MeshRouteAction::FORWARD ||
+        result.action == MeshRouteAction::DELIVER_AND_FORWARD
+    )
+    {
+        Serial.println("[MESH] Forwarding is not yet enabled in this stage");
+    }
+
+    printSeparator();
 }
 
 
 // ============================================================
-// 13. RADIO RECEIVE HANDLER
+// 16. RADIO RECEIVE HANDLER
 // ============================================================
 
 /*
  * Check whether the radio has received a packet.
- *
- * The RadioDriver provides the packet and its RSSI/SNR values.
  */
 void handleRadioReceive()
 {
@@ -651,12 +1019,11 @@ void handleRadioReceive()
 
 
 // ============================================================
-// 14. SETUP
+// 17. SETUP
 // ============================================================
 
 /*
  * Arduino setup function.
- *
  * Runs once when the Wio-E5 starts.
  */
 void setup()
@@ -680,7 +1047,6 @@ void setup()
     {
         Serial.println("[SYSTEM] RADIO INITIALISATION FAILED");
         Serial.println("[SYSTEM] Node cannot receive mesh messages");
-
         return;
     }
 
@@ -691,12 +1057,11 @@ void setup()
 
 
 // ============================================================
-// 15. MAIN LOOP
+// 18. MAIN LOOP
 // ============================================================
 
 /*
  * Arduino loop function.
- *
  * Runs continuously after setup().
  */
 void loop()

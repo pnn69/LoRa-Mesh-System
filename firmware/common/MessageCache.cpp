@@ -221,6 +221,47 @@ void MessageCache::markForwarded(MessageCacheEntry* entry) {
     entry->lastSeenAt = millis();
 }
 
+
+/*
+ * Save an encoded acknowledgement.
+ *
+ * The ACK is stored with the original command so that
+ * duplicate commands can receive the same acknowledgement
+ * without executing the relay action again.
+ */
+void MessageCache::saveAck(
+    MessageCacheEntry* entry,
+    const String& ackPacket
+) {
+    if (entry == nullptr || !entry->occupied) {
+        return;
+    }
+
+    entry->savedAck = ackPacket;
+    entry->lastSeenAt = millis();
+}
+
+/*
+ * Retrieve a previously saved acknowledgement.
+ *
+ * Returns false if no ACK has been saved.
+ */
+bool MessageCache::getSavedAck(
+    const MessageCacheEntry* entry,
+    String& ackPacket
+) const {
+    if (entry == nullptr ||
+        !entry->occupied ||
+        entry->savedAck.isEmpty()) {
+        return false;
+    }
+
+    ackPacket = entry->savedAck;
+
+    return true;
+}
+
+
 /*
  * Remove expired cache entries.
  *
