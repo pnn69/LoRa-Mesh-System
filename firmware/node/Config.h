@@ -185,3 +185,9 @@ static_assert(
     NODE_RELAY_COUNT <= RELAY_MAX_CHANNELS,
     "Too many relay channels configured"
 );
+
+// ============================================================
+// 9. LED CONFIGURATION
+// ============================================================
+static constexpr uint32_t NODE_LED_PIN = PB5;
+static constexpr bool NODE_LED_ACTIVE_HIGH = false;

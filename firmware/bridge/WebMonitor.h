@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <WebServer.h>
 #include <ArduinoJson.h>
+#include <time.h>
 
 // -----------------------------------------------------------------------------
 // WebMonitor
@@ -53,15 +54,19 @@ private:
     // Data stored for one radio event.
     struct RadioEvent
     {
-        uint32_t timestamp;
+        time_t timestamp = 0;
+        bool timestampValid = false;
+
         String direction;
         String from;
         String to;
         String command;
         String messageId;
         String route;
-        int16_t rssi;
-        float snr;
+
+        int16_t rssi = 0;
+        float snr = 0.0f;
+
         String status;
         String payload;
     };

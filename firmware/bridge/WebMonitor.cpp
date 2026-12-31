@@ -4,6 +4,7 @@
 
 #include <WiFi.h>
 #include <ArduinoJson.h>
+#include <time.h>
 
 // -----------------------------------------------------------------------------
 // Web monitor HTML page
@@ -118,7 +119,7 @@ pre {
 
 <div class="card">
     <h2>Recent radio traffic</h2>
-    <div class="small">Most recent events first. Maximum 20 events.</div>
+    <div class="small">Most recent events first. Maximum 20 events. Times are Amsterdam local time.</div>
     <div class="table-wrap">
         <table>
             <thead>
@@ -242,7 +243,7 @@ async function refreshStatus() {
         }
 
         document.getElementById("updated").textContent =
-            "Last updated: " + new Date().toLocaleTimeString();
+            "Last updated: " + safeText(data.localTime);
 
     } catch (error) {
         document.getElementById("updated").textContent =
@@ -377,7 +378,7 @@ void WebMonitor::extractPacketInformation(
         event.from = path[0].as<String>();
     }
 
-    // For packets transmitted by this bridge, identify br1 as sender.
+    // For packets transmitted by this bridge, identify the bridge as sender.
     if (event.from.length() == 0 && event.direction == "TX")
     {
         event.from = BRIDGE_NAME;
@@ -421,6 +422,9 @@ void WebMonitor::storeEvent(const RadioEvent& event)
 
 // -----------------------------------------------------------------------------
 // Records a received or transmitted radio packet.
+//
+// The event timestamp is taken from the ESP32 system clock.
+// If NTP has not synchronised yet, the event is marked as having no valid time.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::addRadioEvent(
@@ -432,7 +436,9 @@ void WebMonitor::addRadioEvent(
 {
     RadioEvent event;
 
-    event.timestamp = millis();
+    event.timestamp = time(nullptr);
+    event.timestampValid = (event.timestamp >= 1704067200);
+
     event.direction = direction;
     event.rssi = rssi;
     event.snr = snr;
@@ -457,6 +463,8 @@ void WebMonitor::addRadioEvent(
 
 // -----------------------------------------------------------------------------
 // Converts one stored event into a JSON object.
+//
+// Event timestamps are formatted using the ESP32 local timezone.
 // TX events do not have meaningful receive RSSI/SNR measurements.
 // -----------------------------------------------------------------------------
 
@@ -464,7 +472,33 @@ void WebMonitor::eventToJson(
     JsonObject output,
     const RadioEvent& event) const
 {
-    output["time"] = String(event.timestamp / 1000UL) + "s";
+    char timeBuffer[24];
+
+    if (event.timestampValid)
+    {
+        struct tm localTimeInfo;
+
+        if (localtime_r(&event.timestamp, &localTimeInfo) != nullptr)
+        {
+            strftime(
+                timeBuffer,
+                sizeof(timeBuffer),
+                "%d-%m-%Y %H:%M:%S",
+                &localTimeInfo
+            );
+
+            output["time"] = timeBuffer;
+        }
+        else
+        {
+            output["time"] = "Time unavailable";
+        }
+    }
+    else
+    {
+        output["time"] = "Time not synced";
+    }
+
     output["direction"] = event.direction;
     output["from"] = event.from;
     output["to"] = event.to;
@@ -490,7 +524,9 @@ void WebMonitor::eventToJson(
 
 // -----------------------------------------------------------------------------
 // Creates the JSON response for the browser.
+//
 // Events are returned newest first.
+// The current local time is also returned for the page's Last updated line.
 // -----------------------------------------------------------------------------
 
 void WebMonitor::handleApiStatus()
@@ -516,6 +552,35 @@ void WebMonitor::handleApiStatus()
 
     document["uptime"] = uptimeSeconds;
     document["freeHeap"] = freeHeap;
+
+    // Provide the current Amsterdam local time to the webpage.
+    time_t now = time(nullptr);
+
+    if (now >= 1704067200)
+    {
+        struct tm localTimeInfo;
+        char timeBuffer[24];
+
+        if (localtime_r(&now, &localTimeInfo) != nullptr)
+        {
+            strftime(
+                timeBuffer,
+                sizeof(timeBuffer),
+                "%d-%m-%Y %H:%M:%S",
+                &localTimeInfo
+            );
+
+            document["localTime"] = timeBuffer;
+        }
+        else
+        {
+            document["localTime"] = "Time unavailable";
+        }
+    }
+    else
+    {
+        document["localTime"] = "Time not synced";
+    }
 
     JsonArray eventArray = document["events"].to<JsonArray>();
 

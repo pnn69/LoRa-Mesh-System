@@ -30,7 +30,9 @@
 #include "RadioDriver.h"
 #include "MQTTController.h"
 #include "WebMonitor.h"
+#include "TimeManager.h"
 #include "secrets.h"
+
 
 
 // ============================================================
@@ -49,6 +51,7 @@ static WiFiManager wifiManager;
 // Separate web monitoring module.
 static WebMonitor webMonitor;
 
+static TimeManager timeManager;
 
 // ============================================================
 // SYSTEM STATE
@@ -756,6 +759,9 @@ void setup()
     {
         initialiseOTA();
     }
+    // Configure Amsterdam local time and start NTP synchronisation.
+    // NTP will synchronise when network access is available.
+    timeManager.begin();    
 
     // Configure MQTT even if Wi-Fi is temporarily unavailable.
     initialiseMQTT();

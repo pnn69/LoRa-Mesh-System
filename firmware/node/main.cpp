@@ -4,7 +4,7 @@
  *
  * WIO-E5 MESH NODE APPLICATION
  *
- * Integration stage 4:
+ * Integration stage 5:
  *   - Radio initialisation.
  *   - Mesh routing.
  *   - Relay command execution.
@@ -13,9 +13,18 @@
  *   - Saved ACK retransmission.
  *   - Legacy JSON command compatibility.
  *   - Legacy heartbeat recognition.
+ *   - Delayed repeater forwarding.
+ *   - Forwarding retry scheduling.
+ *   - Reverse ACK forwarding.
+ *   - Non-blocking LED event indication.
  *
- * Repeater forwarding and retry scheduling will be
- * implemented in the next integration stage.
+ * LED behaviour:
+ *   - One short flash for any received packet.
+ *   - One long flash for a packet delivered locally.
+ *   - Two short flashes after a successful transmission.
+ *
+ * Forwarding uses ForwardQueue.
+ * Radio hardware is accessed only through RadioDriver.
  */
 
 // ============================================================
@@ -28,9 +37,11 @@
 #include "Config.h"
 #include "RadioDriver.h"
 #include "RelayController.h"
+#include "LedController.h"
 
 #include "../common/MeshProtocol.h"
 #include "../common/MeshRouter.h"
+#include "../common/ForwardQueue.h"
 
 
 // ============================================================
@@ -40,6 +51,8 @@
 RadioDriver radio;
 MeshRouter meshRouter;
 RelayController relayController;
+ForwardQueue forwardQueue;
+LedController ledController;
 
 
 // ============================================================
@@ -231,7 +244,43 @@ void initialiseMesh()
 
 
 // ============================================================
-// 9. LEGACY PACKET DECODER
+// 9. FORWARDING QUEUE INITIALISATION
+// ============================================================
+
+/*
+ * Initialise the forwarding queue.
+ *
+ * randomSeed() is used to vary the initial forwarding delay.
+ * The delay itself is selected whenever a message is queued.
+ */
+void initialiseForwardQueue()
+{
+    forwardQueue.begin();
+
+    randomSeed(static_cast<unsigned long>(micros()));
+
+    if (NODE_DEBUG_ENABLED)
+    {
+        Serial.println("[FORWARD] Forwarding queue initialised");
+
+        Serial.print("[FORWARD] Queue capacity: ");
+        Serial.println(FORWARD_QUEUE_CAPACITY);
+
+        Serial.print("[FORWARD] Initial delay: ");
+        Serial.print(FORWARD_MIN_DELAY_MS);
+        Serial.print("-");
+        Serial.print(FORWARD_MAX_DELAY_MS);
+        Serial.println(" ms");
+
+        Serial.print("[FORWARD] Retry interval: ");
+        Serial.print(FORWARD_RETRY_INTERVAL_MS);
+        Serial.println(" ms");
+    }
+}
+
+
+// ============================================================
+// 10. LEGACY PACKET DECODER
 // ============================================================
 
 /*
@@ -444,7 +493,7 @@ bool decodeLegacyPacket(
 
 
 // ============================================================
-// 10. LEGACY HEARTBEAT RECOGNITION
+// 11. LEGACY HEARTBEAT RECOGNITION
 // ============================================================
 
 /*
@@ -491,7 +540,7 @@ bool handleLegacyHeartbeat(const String& packet)
 
 
 // ============================================================
-// 11. GENERAL PACKET DECODER
+// 12. GENERAL PACKET DECODER
 // ============================================================
 
 /*
@@ -533,7 +582,7 @@ bool decodeIncomingPacket(
 
 
 // ============================================================
-// 12. ACK TRANSMISSION
+// 13. ACK TRANSMISSION
 // ============================================================
 
 /*
@@ -541,8 +590,7 @@ bool decodeIncomingPacket(
  * command.
  *
  * The ACK uses the original command's route in reverse.
- * Its destination is therefore learned from the command
- * route, not hardcoded to "br1" or "bridge".
+ * Its destination is learned from the command route.
  *
  * An ACK is saved in the command's cache entry before
  * transmission, so it can be resent if necessary.
@@ -628,6 +676,7 @@ bool createAndSendAck(
 
     if (success)
     {
+        ledController.transmitted();
         Serial.println("[ACK] Transmission successful");
     }
     else
@@ -674,6 +723,7 @@ bool resendSavedAck(
 
     if (success)
     {
+        ledController.transmitted();
         Serial.println("[ACK] Saved ACK transmitted");
     }
     else
@@ -686,7 +736,7 @@ bool resendSavedAck(
 
 
 // ============================================================
-// 13. RELAY COMMAND EXECUTION
+// 14. RELAY COMMAND EXECUTION
 // ============================================================
 
 /*
@@ -812,7 +862,7 @@ bool executeRelayCommand(const MeshMessage& message)
 
 
 // ============================================================
-// 14. LOCAL COMMAND PROCESSING
+// 15. LOCAL COMMAND PROCESSING
 // ============================================================
 
 /*
@@ -873,15 +923,177 @@ void processLocalCommand(
 
 
 // ============================================================
-// 15. RECEIVED PACKET PROCESSING
+// 16. FORWARDING QUEUE MANAGEMENT
+// ============================================================
+
+/*
+ * Add a routed message to the forwarding queue.
+ *
+ * The router has already updated the message route and
+ * sender identity. We encode that updated message here.
+ *
+ * The initial delay is random to reduce the chance that
+ * multiple repeaters transmit simultaneously.
+ */
+bool queueForwardingMessage(const MeshMessage& message)
+{
+    String encodedPacket;
+
+    if (!meshEncodeMessage(message, encodedPacket))
+    {
+        Serial.println("[FORWARD] Could not encode forwarded message");
+        return false;
+    }
+
+    uint16_t delayMs = static_cast<uint16_t>(
+        random(
+            FORWARD_MIN_DELAY_MS,
+            FORWARD_MAX_DELAY_MS + 1
+        )
+    );
+
+    bool queued = forwardQueue.enqueue(
+        message,
+        encodedPacket,
+        delayMs,
+        millis()
+    );
+
+    if (queued)
+    {
+        if (NODE_DEBUG_ENABLED)
+        {
+            Serial.print("[FORWARD] Queued message ID ");
+            Serial.print(message.id);
+
+            Serial.print(" with delay ");
+            Serial.print(delayMs);
+
+            Serial.println(" ms");
+
+            Serial.print("[FORWARD] Queue size: ");
+            Serial.println(forwardQueue.size());
+        }
+    }
+    else if (NODE_DEBUG_ENABLED)
+    {
+        Serial.print("[FORWARD] Message not queued: ");
+
+        if (forwardQueue.size() >= FORWARD_QUEUE_CAPACITY)
+        {
+            Serial.println("queue full");
+        }
+        else
+        {
+            Serial.println("duplicate or invalid message");
+        }
+    }
+
+    return queued;
+}
+
+
+/*
+ * Attempt to transmit one due forwarding queue entry.
+ *
+ * On success:
+ *   - Remove the message from the queue.
+ *   - Mark it as forwarded in MeshRouter.
+ *
+ * On failure:
+ *   - Keep the message in the queue.
+ *   - Retry after FORWARD_RETRY_INTERVAL_MS.
+ *
+ * The router is only told that a message was forwarded
+ * after RadioDriver confirms successful transmission.
+ */
+void processForwardQueue()
+{
+    MeshMessage message;
+    String encodedPacket;
+
+    if (!forwardQueue.getNextDue(
+        message,
+        encodedPacket,
+        millis()
+    ))
+    {
+        return;
+    }
+
+    if (NODE_DEBUG_ENABLED)
+    {
+        Serial.print("[FORWARD] Transmitting message ID ");
+        Serial.println(message.id);
+
+        Serial.print("[FORWARD] Destination: ");
+        Serial.println(message.to);
+
+        Serial.print("[FORWARD] Type: ");
+        Serial.println(meshMessageTypeName(message.type));
+    }
+
+    bool success = radio.transmit(encodedPacket);
+
+    forwardQueue.completeAttempt(
+        message,
+        success,
+        millis()
+    );
+
+    if (success)
+    {
+        ledController.transmitted();
+
+        /*
+         * Prevent future copies of this message from
+         * being forwarded again by this node.
+         */
+        meshRouter.markForwarded(message);
+
+        if (NODE_DEBUG_ENABLED)
+        {
+            Serial.print("[FORWARD] Transmission successful: ");
+            Serial.println(message.id);
+
+            Serial.print("[FORWARD] Remaining queue size: ");
+            Serial.println(forwardQueue.size());
+        }
+    }
+    else
+    {
+        if (NODE_DEBUG_ENABLED)
+        {
+            Serial.print("[FORWARD] Transmission failed: ");
+            Serial.println(message.id);
+
+            Serial.print("[FORWARD] Retry scheduled in ");
+            Serial.print(FORWARD_RETRY_INTERVAL_MS);
+            Serial.println(" ms");
+        }
+    }
+}
+
+
+
+// ============================================================
+// 17. RECEIVED PACKET PROCESSING
 // ============================================================
 
 /*
  * Process an incoming radio packet.
  *
- * Heartbeats are handled separately.
- * Commands are routed and locally executed when appropriate.
- * ACK packets are not treated as relay commands.
+ * The mesh router determines whether the message should
+ * be delivered locally, forwarded, or both.
+ *
+ * COMMAND messages can operate local relays.
+ * ACK messages are routed in reverse using ackPos.
+ * Other forwardable messages use the same forwarding queue.
+ *
+ * LED behaviour:
+ *   - New locally delivered packet: long flash.
+ *   - New non-local packet: short flash.
+ *   - Duplicate packet: no RX flash.
  */
 void processReceivedPacket(
     const String& packet,
@@ -908,8 +1120,10 @@ void processReceivedPacket(
         Serial.println(snr);
     }
 
+    // Older heartbeat packets are informational.
     if (handleLegacyHeartbeat(packet))
     {
+        ledController.receivedOther();
         printSeparator();
         return;
     }
@@ -918,6 +1132,8 @@ void processReceivedPacket(
 
     if (!decodeIncomingPacket(packet, message))
     {
+        ledController.receivedOther();
+
         Serial.println("[MESH] Packet could not be decoded");
         printSeparator();
         return;
@@ -941,8 +1157,10 @@ void processReceivedPacket(
         Serial.println(meshMessageTypeName(message.type));
     }
 
+    // Process the packet through the mesh router.
     MeshRouteResult result = meshRouter.process(message);
 
+    // Print routing information.
     if (NODE_DEBUG_ENABLED)
     {
         Serial.print("[MESH] Duplicate: ");
@@ -951,50 +1169,83 @@ void processReceivedPacket(
         printRouteAction(result.action);
     }
 
-    /*
-     * ACK messages are not relay commands.
-     *
-     * Reverse ACK forwarding will be integrated with
-     * repeater forwarding in the next stage.
-     */
-    if (message.type == MeshMessageType::ACK)
+    // Only new packets generate an RX LED event.
+    if (!result.duplicate)
     {
-        Serial.println("[ACK] ACK received; forwarding not yet integrated");
+        if (
+            result.action == MeshRouteAction::DELIVER_LOCAL ||
+            result.action == MeshRouteAction::DELIVER_AND_FORWARD
+        )
+        {
+            ledController.receivedLocal();
+        }
+        else if (
+            result.action == MeshRouteAction::FORWARD
+        )
+        {
+            ledController.receivedOther();
+        }
+    }
+
+    // Reject invalid messages.
+    if (result.action == MeshRouteAction::REJECT)
+    {
+        Serial.println("[MESH] Router rejected the message");
         printSeparator();
         return;
     }
 
-    /*
-     * Only process commands that the router delivered
-     * to this node.
-     */
+    // Ignore messages that do not concern this node.
+    if (result.action == MeshRouteAction::IGNORE)
+    {
+        printSeparator();
+        return;
+    }
+
+    // Handle an ACK that has reached its destination.
     if (
-        message.type == MeshMessageType::COMMAND &&
+        result.message.type == MeshMessageType::ACK &&
         result.action == MeshRouteAction::DELIVER_LOCAL
+    )
+    {
+        if (NODE_DEBUG_ENABLED)
+        {
+            Serial.print("[ACK] ACK reached its destination. Status: ");
+            Serial.println(result.message.status);
+        }
+
+        printSeparator();
+        return;
+    }
+
+    // Execute a command delivered to this node.
+    if (
+        result.message.type == MeshMessageType::COMMAND &&
+        (
+            result.action == MeshRouteAction::DELIVER_LOCAL ||
+            result.action == MeshRouteAction::DELIVER_AND_FORWARD
+        )
     )
     {
         processLocalCommand(result.message);
     }
 
-    /*
-     * FORWARD and DELIVER_AND_FORWARD are intentionally
-     * not transmitted in this stage. Repeater forwarding
-     * and retry scheduling will be added next.
-     */
+    // Queue messages that need forwarding.
     if (
         result.action == MeshRouteAction::FORWARD ||
         result.action == MeshRouteAction::DELIVER_AND_FORWARD
     )
     {
-        Serial.println("[MESH] Forwarding is not yet enabled in this stage");
+        queueForwardingMessage(result.message);
     }
 
     printSeparator();
 }
 
 
+
 // ============================================================
-// 16. RADIO RECEIVE HANDLER
+// 18. RADIO RECEIVE HANDLER
 // ============================================================
 
 /*
@@ -1019,18 +1270,19 @@ void handleRadioReceive()
 
 
 // ============================================================
-// 17. SETUP
+// 19. SETUP
 // ============================================================
+
 
 /*
  * Arduino setup function.
  * Runs once when the Wio-E5 starts.
  */
+
 void setup()
 {
     Serial.begin(NODE_SERIAL_BAUD);
-
-    delay(500);
+    delay(1000);
 
     Serial.println();
     Serial.println("========================================");
@@ -1040,8 +1292,14 @@ void setup()
     Serial.print("[SYSTEM] Starting node: ");
     Serial.println(NODE_NAME);
 
+    ledController.begin(
+        NODE_LED_PIN,
+        NODE_LED_ACTIVE_HIGH
+    );
+
     initialiseRelays();
     initialiseMesh();
+    initialiseForwardQueue();
 
     if (!initialiseRadio())
     {
@@ -1052,20 +1310,35 @@ void setup()
 
     Serial.println("[SYSTEM] Node initialisation complete");
     Serial.println("[SYSTEM] Listening for LoRa packets");
-    Serial.println("========================================");
 }
 
 
+
+
 // ============================================================
-// 18. MAIN LOOP
+// 20. MAIN LOOP
 // ============================================================
 
 /*
  * Arduino loop function.
  * Runs continuously after setup().
+ *
+ * Each pass:
+ *   1. Updates the LED pattern without blocking.
+ *   2. Updates relay safety timers.
+ *   3. Checks for received radio packets.
+ *   4. Processes one due forwarding transmission.
+ *   5. Cleans up expired mesh cache entries.
  */
-void loop()
+
+ void loop()
 {
+    /*
+     * Advance any active LED pattern.
+     * This does not use delay() and does not block the loop.
+     */
+    ledController.update();
+
     relayController.update();
 
     if (radio.isReady())
@@ -1073,5 +1346,20 @@ void loop()
         handleRadioReceive();
     }
 
+    /*
+     * Process at most one forwarding transmission per loop.
+     * This keeps the queue processing predictable.
+     */
+    if (radio.isReady())
+    {
+        processForwardQueue();
+    }
+
     meshRouter.cleanup();
+
+    /*
+     * Update again so newly queued LED events can start
+     * without waiting for another complete loop iteration.
+     */
+    ledController.update();
 }
