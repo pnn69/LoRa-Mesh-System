@@ -315,7 +315,7 @@ Observed floor3 heartbeat:
 - [x] Confirm the automation starts `timer.floor_3_lora_timeout`.
 - [x] Confirm the timer changes from idle to active.
 - [x] Confirm the timer starts with 13 hours remaining.
-- [ ] Confirm `binary_sensor.floor_3_lora_online` reports `on`.
+- [x] Confirm `binary_sensor.floor_3_lora_online` reports `on`.
 - [ ] Confirm the timer restarts after a subsequent heartbeat.
 - [ ] Confirm the timer expires after 13 hours without a heartbeat.
 - [ ] Confirm the online sensor changes to `off` after timeout.
